@@ -116,7 +116,8 @@ final class BrightnessController {
     let inputTap = SystemInputTap()
     let sunLocation = SunLocation()
 
-    @ObservationIgnored private let link = DDCLink()
+    // Temporary bridge until per-display state: follows the single external display's ID.
+    @ObservationIgnored private var link = DDCLink(displayID: ExternalDisplay.current()?.displayID ?? CGMainDisplayID())
     @ObservationIgnored private let hud = LevelHUD()
     @ObservationIgnored private let dimmer = SoftwareDimmer()
     @ObservationIgnored private let hotkeys = HotkeyCenter()
@@ -202,6 +203,7 @@ final class BrightnessController {
     /// Re-reads the monitor so the UI matches changes made with the monitor's own buttons.
     func refresh() async {
         display = ExternalDisplay.current()
+        if let id = display?.displayID, id != link.displayID { link = DDCLink(displayID: id) }
         isHDRActive = display?.isHDRActive ?? false
         isMonitorAudioActive = SystemStatus.isOutputtingToDisplayAudio()
 

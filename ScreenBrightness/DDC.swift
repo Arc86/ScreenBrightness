@@ -45,9 +45,11 @@ final class DDCService: @unchecked Sendable {
         var framebuffer: DisplayIdentity?
         while case let entry = IOIteratorNext(iterator), entry != 0 {
             defer { IOObjectRelease(entry) }
-            if let attributes = IORegistryEntryCreateCFProperty(entry, "DisplayAttributes" as CFString, kCFAllocatorDefault, 0)?
-                .takeRetainedValue() as? [String: Any] {
-                framebuffer = (attributes["ProductAttributes"] as? [String: Any]).map(identity(from:))
+            if isFramebuffer(entry) {
+                // Reset on every framebuffer so a proxy never inherits a previous one's identity.
+                let attributes = IORegistryEntryCreateCFProperty(entry, "DisplayAttributes" as CFString, kCFAllocatorDefault, 0)?
+                    .takeRetainedValue() as? [String: Any]
+                framebuffer = (attributes?["ProductAttributes"] as? [String: Any]).map(identity(from:))
                 continue
             }
             guard IOObjectConformsTo(entry, "DCPAVServiceProxy") != 0,
@@ -61,6 +63,15 @@ final class DDCService: @unchecked Sendable {
         return found
     }
 
+    private static func isFramebuffer(_ entry: io_service_t) -> Bool {
+        if IOObjectConformsTo(entry, "IOMobileFramebufferShim") != 0 { return true }
+        var name = [CChar](repeating: 0, count: 128)
+        var className = [CChar](repeating: 0, count: 128)
+        IORegistryEntryGetName(entry, &name)
+        IOObjectGetClass(entry, &className)
+        return String(cString: name).contains("AppleCLCD2") || String(cString: className).contains("AppleCLCD2")
+    }
+
     private static func identity(from product: [String: Any]) -> DisplayIdentity {
         DisplayIdentity(
             vendorID: (product["LegacyManufacturerID"] as? NSNumber)?.uint32Value ?? 0,
@@ -72,11 +83,12 @@ final class DDCService: @unchecked Sendable {
     /// The service for one display, or nil unless it pairs with exactly one service.
     /// Never falls back to "some external service": an ambiguous mapping means unavailable.
     static func forDisplay(_ id: CGDirectDisplayID) -> DDCService? {
+        guard CGDisplayIsBuiltin(id) == 0 else { return nil }
         let discovered = discover()
         var ids = [CGDirectDisplayID](repeating: 0, count: 16)
         var count: UInt32 = 0
         guard CGGetOnlineDisplayList(UInt32(ids.count), &ids, &count) == .success else { return nil }
-        let displays = ids.prefix(Int(count)).map { displayID in
+        let displays = ids.prefix(Int(count)).filter { CGDisplayIsBuiltin($0) == 0 }.map { displayID in
             (id: displayID, identity: DisplayIdentity(
                 vendorID: CGDisplayVendorNumber(displayID),
                 productID: CGDisplayModelNumber(displayID),
@@ -84,7 +96,7 @@ final class DDCService: @unchecked Sendable {
                 name: ""))
         }
         let matched = DDCServiceMatcher.match(services: discovered.map(\.identity), displays: displays)
-        logger.info("display \(id): \(discovered.count) DDC services, \(matched.count) matched")
+        logger.notice("display \(id): \(discovered.count) DDC services, \(matched.count) matched")
         guard let index = matched.first(where: { $0.value == id })?.key else { return nil }
         return discovered[index].service
     }

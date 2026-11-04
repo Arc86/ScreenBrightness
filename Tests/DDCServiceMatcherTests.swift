@@ -50,4 +50,28 @@ import Testing
             displays: [(id: 7, identity: identity(0x10AC, 0xA0C5, serial: 222))])
         #expect(result.isEmpty)
     }
+
+    @Test func zeroSerialOnOneSideMatchesWhenUnique() {
+        let result = DDCServiceMatcher.match(
+            services: [identity(0x10AC, 0xA0C5)],
+            displays: [(id: 7, identity: identity(0x10AC, 0xA0C5, serial: 222))])
+        #expect(result == [0: 7])
+    }
+
+    @Test func zeroSerialOnOneSideIsRefusedWhenItFitsTwoDisplays() {
+        let result = DDCServiceMatcher.match(
+            services: [identity(0x10AC, 0xA0C5)],
+            displays: [(id: 7, identity: identity(0x10AC, 0xA0C5, serial: 111)),
+                       (id: 9, identity: identity(0x10AC, 0xA0C5, serial: 222))])
+        #expect(result.isEmpty)
+    }
+
+    @Test func partialAmbiguityKeepsOnlyTheUniquePair() {
+        let a = identity(0x10AC, 0xA0C5)
+        let b = identity(0x3699, 0x0D01)
+        let result = DDCServiceMatcher.match(
+            services: [a, a, b],
+            displays: [(id: 7, identity: a), (id: 8, identity: a), (id: 9, identity: b)])
+        #expect(result == [2: 9])
+    }
 }

@@ -96,6 +96,7 @@ targets:
       - Tests
       - ScreenBrightness/DDCProtocol.swift
       - ScreenBrightness/BrightnessLevel.swift
+      - ScreenBrightness/ArrangementLayout.swift
       - ScreenBrightness/MonitorCapabilities.swift
       - ScreenBrightness/Preset.swift
       - ScreenBrightness/Hotkeys.swift

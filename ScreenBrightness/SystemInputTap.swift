@@ -3,10 +3,11 @@ import ApplicationServices
 import Observation
 
 /// A system-wide event tap for input macOS doesn't hand to the app on its own:
-/// - the keyboard brightness keys (F1/F2 on Mac layouts), which go nowhere without a built-in display;
+/// - the keyboard brightness keys (F1/F2 on Mac layouts), when the controller wants them (a screen it
+///   controls is under the mouse);
 /// - the volume keys, when the controller wants them (sound playing through the monitor);
 /// - scroll-wheel events over the menu bar icon, which macOS 26+ doesn't deliver to status items.
-/// Both are swallowed once handled. Needs Accessibility access.
+/// Each is swallowed once handled. Needs Accessibility access.
 @MainActor
 @Observable
 final class SystemInputTap {
@@ -16,13 +17,15 @@ final class SystemInputTap {
 
     private(set) var isTrusted = AXIsProcessTrusted()
 
-    @ObservationIgnored var onBrightnessKey: ((BrightnessDirection, _ fine: Bool) -> Void)?
+    /// Returns whether the key was handled; unhandled brightness keys pass through to macOS.
+    @ObservationIgnored var onBrightnessKey: ((BrightnessDirection, _ fine: Bool) -> Bool)?
     /// Returns whether the key was handled; unhandled volume keys pass through to macOS.
     @ObservationIgnored var onVolumeKey: ((VolumeKey, _ fine: Bool) -> Bool)?
     @ObservationIgnored var onStatusItemScroll: ((_ deltaY: Double, _ isPrecise: Bool) -> Void)?
     @ObservationIgnored private var tap: CFMachPort?
     @ObservationIgnored private var trustPoll: Timer?
-    /// Whether the last volume key-down was handled, so its key-up is swallowed too.
+    /// Whether the last brightness and volume key-downs were handled, so their key-ups are swallowed too.
+    @ObservationIgnored private var capturedBrightnessKey = false
     @ObservationIgnored private var capturedVolumeKey = false
 
     // From IOKit/hidsystem/ev_keymap.h.
@@ -118,9 +121,9 @@ final class SystemInputTap {
         switch keyCode {
         case Self.brightnessUpKey, Self.brightnessDownKey:
             if isKeyDown {
-                onBrightnessKey?(keyCode == Self.brightnessUpKey ? .up : .down, fine)
+                capturedBrightnessKey = onBrightnessKey?(keyCode == Self.brightnessUpKey ? .up : .down, fine) ?? false
             }
-            return true
+            return capturedBrightnessKey
         case Self.soundUpKey, Self.soundDownKey, Self.muteKey:
             if isKeyDown {
                 let key: VolumeKey = keyCode == Self.soundUpKey ? .up : keyCode == Self.soundDownKey ? .down : .mute

@@ -39,6 +39,10 @@ final class ScreenController: Identifiable {
     private(set) var changeIgnored = false
     private(set) var isHDRActive = false
 
+    /// Runs after a colour preset change has been read back, so shared state (the schedule,
+    /// display audio) can catch up with what the monitor did.
+    @ObservationIgnored var onColorPresetSettled: (() -> Void)?
+
     var inputs: [MonitorInput] { capabilities?.inputs ?? [] }
     var colorPresets: [ColorPreset] { capabilities?.colorPresets ?? [] }
 
@@ -232,7 +236,10 @@ final class ScreenController: Identifiable {
         // Some presets (sRGB) lock brightness; read it back so the menu shows what the monitor did.
         Task { [weak self] in
             try? await Task.sleep(for: .seconds(1.5))
-            await self?.refresh()
+            guard let self else { return }
+            await self.refresh()
+            guard self.isActive else { return }
+            self.onColorPresetSettled?()
         }
     }
 

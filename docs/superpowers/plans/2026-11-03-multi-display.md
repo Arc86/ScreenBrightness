@@ -20,8 +20,8 @@
 - With one screen, the menu is today's menu plus a resolution row. Nothing else changes.
 - Built-in screen: left out of presets, schedule and dim-when-idle while auto-brightness is on, or when its state can't be read.
 - Pure logic files contain no system calls and are added to the `ScreenBrightnessTests` target's `sources` in `project.yml`, like `BrightnessLevel.swift`.
-- Test command: `xcodegen generate && xcodebuild test -scheme ScreenBrightness -destination 'platform=macOS' -quiet`
-- Build command: `xcodegen generate && xcodebuild -scheme ScreenBrightness -configuration Debug -destination 'platform=macOS' -quiet build`
+- Test command: `xcodegen generate && xcodebuild test -scheme ScreenBrightness -destination 'platform=macOS,arch=arm64' -quiet`
+- Build command: `xcodegen generate && xcodebuild -scheme ScreenBrightness -configuration Debug -destination 'platform=macOS,arch=arm64' -quiet build`
 - Test hardware: a MacBook plus one external monitor at a time (MSI MPG321CX or a Dell).
 
 ## Review Focus

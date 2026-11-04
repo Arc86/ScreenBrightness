@@ -57,7 +57,7 @@
   - `dropLeftOfMainSnapsToLeftEdge`: `snapped(moving: 2, to: CGPoint(x: -2400, y: 100), in: [macBook, dell])` puts Dell at `x == -2560`, `y == 100`, MacBook still at (0,0), and `isValid` holds.
   - `overlappingDropIsResolved`: moving Dell to (200, 50) yields a valid layout with Dell touching the MacBook's nearest edge (right edge, `x == 1512`).
   - `gapIsClosed`: moving Dell to (3000, 0) yields `x == 1512`.
-  - `verticalPositionIsClampedToKeepEdgesTouching`: moving Dell to (1512, 5000) yields `dell.minY == 981` (edges overlap by 1 pt), and the result is valid.
+  - `positionIsClampedToKeepEdgesTouching`: moving Dell to (1512, 5000) puts Dell below the MacBook at `y == 982`, `x == 1511` (edges overlap by 1 pt), and the result is valid.
   - `swapPutsDellOnTheLeft`: `swapped(1, 2, in:)` gives Dell `minX == -2560`, `minY == 0`, MacBook at (0,0).
   - `threeScreensRepackAfterDraggingOutTheMiddle`: MacBook(0,0), Dell at x 1512, a third `msi = ScreenFrame(id: 3, frame: CGRect(x: 4072, y: 0, width: 3840, height: 2160))`. Moving Dell to the left of the MacBook leaves MSI touching the MacBook (`msi.minX == 1512`), and the result is valid.
   - `bottomsAlign`: Dell at (1512, -300) gets `maxY == 982` after `bottomsAligned`.
@@ -71,12 +71,16 @@
 ```
 snapped(moving, proposed):
   others = screens without moving
-  candidates = for each other o, for each side:
+  for each other o, pick ONE side from the direction of the proposed centre relative to o's centre:
+      dx = (proposedCentre.x - o.midX) / ((w + o.width) / 2)
+      dy = (proposedCentre.y - o.midY) / ((h + o.height) / 2)
+      |dx| >= |dy| → right if dx > 0 else left; otherwise below if dy > 0 else above
       left:   x = o.minX - w, y = clamp(proposed.y, o.minY - h + 1, o.maxY - 1)
       right:  x = o.maxX,     y = same clamp
       above:  y = o.minY - h, x = clamp(proposed.x, o.minX - w + 1, o.maxX - 1)
       below:  y = o.maxY,     x = same clamp
   keep candidates that overlap no other screen; pick the nearest to proposed (Euclidean)
+  (if none survive, try the other three sides of each screen the same way)
   then repack: while some screen is not connected to main's group,
       snap it (same candidate rule, from its current origin) to the nearest screen in the group
   translate everything so main is at (0,0)
@@ -354,10 +358,10 @@ snapped(moving, proposed):
 
 **Files:**
 - Modify: `README.md` (Features: per-screen brightness, built-in screen, arrangement, resolution. Requirements: MacBook built-in supported. Project layout table: new files.)
-- Create: `docs/two-monitor-checklist.md`
+- Create: `docs/manual-checklist.md`
 
 - [ ] **Step 1: Update the README.** Keep its voice: short, plain, second person.
-- [ ] **Step 2: Write `docs/two-monitor-checklist.md`** for the day two external monitors are connected:
+- [ ] **Step 2: Write `docs/manual-checklist.md`**: every manual/hardware check from Tasks 3–9 (agents don't run them), plus a section for the day two external monitors are connected:
   - Each slider moves only its own monitor.
   - With two identical monitors, brightness shows as unavailable if they can't be told apart, and nothing changes on either.
   - Contrast and input go to the right monitor.

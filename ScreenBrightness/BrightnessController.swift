@@ -20,7 +20,7 @@ final class BrightnessController {
     // MARK: Monitor state
 
     private(set) var status: Status = .connecting
-    private(set) var display: ExternalDisplay?
+    private(set) var display: ScreenInfo?
     /// See `BrightnessLevel`: 0…100 is hardware brightness, below 0 is extra (software) dimming.
     private(set) var level: Double = 50
     private(set) var capabilities: MonitorCapabilities?
@@ -117,7 +117,7 @@ final class BrightnessController {
     let sunLocation = SunLocation()
 
     // Temporary bridge until per-display state: follows the single external display's ID.
-    @ObservationIgnored private var link = DDCLink(displayID: ExternalDisplay.current()?.displayID ?? CGMainDisplayID())
+    @ObservationIgnored private var link = DDCLink(displayID: ScreenInfo.online().first { !$0.isBuiltIn }?.displayID ?? CGMainDisplayID())
     @ObservationIgnored private let hud = LevelHUD()
     @ObservationIgnored private let dimmer = SoftwareDimmer()
     @ObservationIgnored private let hotkeys = HotkeyCenter()
@@ -202,7 +202,7 @@ final class BrightnessController {
 
     /// Re-reads the monitor so the UI matches changes made with the monitor's own buttons.
     func refresh() async {
-        display = ExternalDisplay.current()
+        display = ScreenInfo.online().first { !$0.isBuiltIn }
         if let id = display?.displayID, id != link.displayID { link = DDCLink(displayID: id) }
         isHDRActive = display?.isHDRActive ?? false
         isMonitorAudioActive = SystemStatus.isOutputtingToDisplayAudio()
@@ -254,7 +254,7 @@ final class BrightnessController {
             contrast = percent(reading)
         }
         if !colorPresets.isEmpty, let reading = await link.read(.colorPreset) {
-            let code = ColorPreset.fromReading(reading.current, monitor: display?.storageKey)
+            let code = ColorPreset.fromReading(reading.current, monitor: display?.modelKey)
             colorPreset = colorPresets.first { $0.code == code }
         }
         if capabilities.supports(.volume), let reading = await link.read(.volume) {
@@ -268,7 +268,7 @@ final class BrightnessController {
     /// Cached per monitor model, since the capabilities string takes about a second to read.
     private func loadCapabilities() async -> MonitorCapabilities? {
         guard let display else { return nil }
-        let key = "capabilities.\(display.storageKey)"
+        let key = "capabilities.\(display.modelKey)"
         if let cached = UserDefaults.standard.string(forKey: key) {
             return MonitorCapabilities(parsing: cached)
         }

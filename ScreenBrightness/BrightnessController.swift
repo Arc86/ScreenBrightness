@@ -179,7 +179,10 @@ final class BrightnessController {
             MainActor.assumeIsolated { self?.reconnect() }
         }
         center.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.screens.forEach { $0.tearDown() } }
+            MainActor.assumeIsolated {
+                self?.screens.forEach { $0.tearDown() }
+                SoftwareDimmer.restoreAll()
+            }
         }
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.reconnect() }

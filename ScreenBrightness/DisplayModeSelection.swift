@@ -58,7 +58,9 @@ enum DisplayModeSelection {
         }
         let currentIndex = candidates.firstIndex(of: current)!
         if !picks.contains(currentIndex) {
-            let nearest = picks.indices.min { abs(picks[$0] - currentIndex) < abs(picks[$1] - currentIndex) }!
+            // Keep the first and last picks so the range always spans smallest to largest.
+            let nearest = picks.indices.dropFirst().dropLast()
+                .min { abs(picks[$0] - currentIndex) < abs(picks[$1] - currentIndex) }!
             picks[nearest] = currentIndex
         }
         return picks.sorted().map { candidates[$0] }

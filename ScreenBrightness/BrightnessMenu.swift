@@ -5,6 +5,9 @@ struct BrightnessMenu: View {
     let controller: BrightnessController
 
     @State private var contentHeight: CGFloat = 0
+    /// Bumped whenever the screen layout may have changed (including mirroring toggles, which keep the screen
+    /// count), so the arrangement gate below is re-evaluated and the section is rebuilt with fresh frames.
+    @State private var arrangementGeneration = 0
 
     /// Tall menus (many screens) scroll instead of running off the display.
     private var maximumHeight: CGFloat {
@@ -24,6 +27,10 @@ struct BrightnessMenu: View {
         // The window is reused between openings, so resync with the monitor each time it is shown.
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
             Task { await controller.refresh() }
+            arrangementGeneration += 1
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
+            arrangementGeneration += 1
         }
     }
 
@@ -31,6 +38,8 @@ struct BrightnessMenu: View {
         let screens = controller.screens
         let isSingle = screens.count <= 1
         // Mirrored sets count once, so two screens can still leave nothing to arrange.
+        // Reading the generation makes this body depend on it.
+        let generation = arrangementGeneration
         let arrangement = isSingle ? [] : DisplayArrangement.current()
         return VStack(alignment: .leading, spacing: 16) {
             ForEach(Array(screens.enumerated()), id: \.element.id) { index, screen in
@@ -51,6 +60,7 @@ struct BrightnessMenu: View {
 
             if arrangement.count >= 2 {
                 ArrangementSection(frames: arrangement)
+                    .id(generation)
             }
 
             if !controller.inputTap.isTrusted {

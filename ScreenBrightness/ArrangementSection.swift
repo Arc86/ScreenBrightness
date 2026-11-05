@@ -24,34 +24,24 @@ struct ArrangementSection: View {
     }
 
     var body: some View {
-        // The parent only includes the section when it will show, so the modifiers below are always live.
-        Group {
-            if frames.count >= 2 {
-                VStack(alignment: .leading, spacing: 16) {
-                    Divider()
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Arrangement")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                        map
-                        actions
-                        if let message {
-                            Text(message)
-                                .font(.system(size: 11))
-                                .foregroundStyle(.red)
-                        }
-                    }
+        // The parent only includes the section when it shows 2+ tiles, and rebuilds it (via .id) when the screens change.
+        VStack(alignment: .leading, spacing: 16) {
+            Divider()
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Arrangement")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                map
+                actions
+                if let message {
+                    Text(message)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.red)
                 }
             }
         }
         .background(WindowReader(window: $window))
         .onAppear(perform: reload)
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
-            reload()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
-            reload()
-        }
     }
 
     // MARK: Map

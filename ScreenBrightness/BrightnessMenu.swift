@@ -30,6 +30,8 @@ struct BrightnessMenu: View {
     private var content: some View {
         let screens = controller.screens
         let isSingle = screens.count <= 1
+        // Mirrored sets count once, so two screens can still leave nothing to arrange.
+        let arrangement = isSingle ? [] : DisplayArrangement.current()
         return VStack(alignment: .leading, spacing: 16) {
             ForEach(Array(screens.enumerated()), id: \.element.id) { index, screen in
                 if index > 0 { Divider() }
@@ -47,7 +49,9 @@ struct BrightnessMenu: View {
                 sharedControls
             }
 
-            ArrangementSection()
+            if arrangement.count >= 2 {
+                ArrangementSection(frames: arrangement)
+            }
 
             if !controller.inputTap.isTrusted {
                 Divider()

@@ -14,8 +14,9 @@ struct ArrangementSection: View {
     @State private var messageToken = 0
     @State private var window: NSWindow?
 
-    init() {
-        _frames = State(initialValue: DisplayArrangement.current())
+    /// `frames` is what the parent just read, so building the view does not query CoreGraphics again.
+    init(frames: [ScreenFrame]) {
+        _frames = State(initialValue: frames)
     }
 
     private var space: ArrangementMapSpace {
@@ -23,9 +24,8 @@ struct ArrangementSection: View {
     }
 
     var body: some View {
-        // The zero-height anchor keeps the lifecycle modifiers alive while the section is hidden.
-        ZStack {
-            Color.clear.frame(height: 0)
+        // The parent only includes the section when it will show, so the modifiers below are always live.
+        Group {
             if frames.count >= 2 {
                 VStack(alignment: .leading, spacing: 16) {
                     Divider()
@@ -44,8 +44,6 @@ struct ArrangementSection: View {
                 }
             }
         }
-        // Cancels the menu's row spacing while the section is hidden.
-        .padding(.top, frames.count >= 2 ? 0 : -16)
         .background(WindowReader(window: $window))
         .onAppear(perform: reload)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
@@ -118,10 +116,9 @@ struct ArrangementSection: View {
         let proposed = space.proposedOrigin(for: screen.frame, mapTranslation: translation)
         let result = ArrangementLayout.snapped(moving: screen.id, to: proposed, in: frames)
         // The tile stays where it was dropped until the new arrangement is known, so a refusal can animate it back.
-        let applied = commit(result)
-        if applied && result != frames {
-            drag = nil
-        } else {
+        // Success: commit replaces the layout and clears the drag, so the tile ends where it was dropped.
+        // Failure or no change: animate the tile back to its place.
+        if !commit(result) || result == frames {
             withAnimation(.snappy) { drag = nil }
         }
     }

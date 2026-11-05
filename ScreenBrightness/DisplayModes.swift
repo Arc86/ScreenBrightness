@@ -1,4 +1,5 @@
 import CoreGraphics
+import os
 
 /// Reads and switches a display's resolution modes (the "Larger Text / More Space" steps).
 enum DisplayModes {
@@ -10,16 +11,19 @@ enum DisplayModes {
         CGDisplayCopyDisplayMode(displayID).map(info(from:))
     }
 
-    /// The largest mode by pixel count, which is the panel's native resolution.
+    /// The largest backing size; callers only use its aspect ratio to filter modes.
     static func native(for displayID: CGDirectDisplayID) -> (width: Int, height: Int)? {
         rawModes(for: displayID)
             .max { $0.pixelWidth * $0.pixelHeight < $1.pixelWidth * $1.pixelHeight }
             .map { (width: $0.pixelWidth, height: $0.pixelHeight) }
     }
 
-    /// Switches to the mode with this `ioDisplayModeID` and keeps it across restarts.
+    private static let log = Logger(subsystem: "com.jespermol.ScreenBrightness", category: "DisplayModes")
+
+    /// Switches to the mode with this `ioDisplayModeID`. With `permanently` false the change lasts only
+    /// while this app runs: macOS undoes it when the app quits or crashes.
     @discardableResult
-    static func apply(_ modeID: Int32, to displayID: CGDirectDisplayID) -> Bool {
+    static func apply(_ modeID: Int32, to displayID: CGDirectDisplayID, permanently: Bool) -> Bool {
         guard let mode = rawModes(for: displayID).first(where: { $0.ioDisplayModeID == modeID }) else { return false }
         var config: CGDisplayConfigRef?
         guard CGBeginDisplayConfiguration(&config) == .success, let config else { return false }
@@ -27,7 +31,7 @@ enum DisplayModes {
             CGCancelDisplayConfiguration(config)
             return false
         }
-        guard CGCompleteDisplayConfiguration(config, .permanently) == .success else {
+        guard CGCompleteDisplayConfiguration(config, permanently ? .permanently : .forAppOnly) == .success else {
             CGCancelDisplayConfiguration(config)
             return false
         }

@@ -189,9 +189,10 @@ private struct ResolutionRow: View {
 
     private func choose(_ step: DisplayModeInfo) {
         guard step.id != currentID, let previous = DisplayModes.current(for: displayID) else { return }
-        guard DisplayModes.apply(step.id, to: displayID) else { return }
+        // App-only until the user presses Keep, so quitting or crashing during the prompt restores the old mode.
+        guard DisplayModes.apply(step.id, to: displayID, permanently: false) else { return }
         currentID = step.id
-        confirmation.ask(on: displayID, revertTo: previous.id)
+        confirmation.ask(on: displayID, keep: step.id, revertTo: previous.id)
     }
 }
 

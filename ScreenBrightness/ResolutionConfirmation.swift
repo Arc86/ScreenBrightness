@@ -1,6 +1,7 @@
 import AppKit
 import Observation
 import SwiftUI
+import os
 
 /// The "Keep this resolution?" prompt. Reverts by itself after 15 seconds so a bad mode can never
 /// leave the screen unreadable.
@@ -10,29 +11,40 @@ final class ResolutionConfirmation {
     @Observable
     final class Model {
         var remaining = 15
+        var isReverting = false
     }
 
     private let model = Model()
     private var panel: NSPanel?
     private var displayID: CGDirectDisplayID?
     private var revertModeID: Int32 = 0
+    private var keepModeID: Int32 = 0
+    private static let log = Logger(subsystem: "com.jespermol.ScreenBrightness", category: "ResolutionConfirmation")
+
+    /// Borderless panels can't become key by default, which the Keep shortcut needs.
+    private final class KeyablePanel: NSPanel {
+        override var canBecomeKey: Bool { true }
+    }
     private var countdownTask: Task<Void, Never>?
     private var observer: (any NSObjectProtocol)?
 
     /// Whether a prompt is open.
     var isAsking: Bool { panel != nil }
 
-    /// Shows the prompt on `displayID`. A prompt that is already open is accepted first.
-    func ask(on displayID: CGDirectDisplayID, revertTo modeID: Int32) {
-        close()
+    /// Shows the prompt on `displayID`. `keep` is the mode just applied app-only; pressing Keep commits it
+    /// permanently. A prompt that is already open is accepted first.
+    func ask(on displayID: CGDirectDisplayID, keep keepID: Int32, revertTo modeID: Int32) {
+        keepNow()
         self.displayID = displayID
+        keepModeID = keepID
         revertModeID = modeID
         model.remaining = 15
+        model.isReverting = false
 
-        let view = ResolutionConfirmationView(model: model, keep: { [weak self] in self?.close() },
-                                              revert: { [weak self] in self?.revert() })
+        let view = ResolutionConfirmationView(model: model, keep: { [weak self] in self?.keepNow() },
+                                              revert: { [weak self] in self?.startRevert() })
         let host = NSHostingController(rootView: view)
-        let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+        let panel = KeyablePanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
                             backing: .buffered, defer: false)
         panel.contentViewController = host
         panel.isOpaque = false
@@ -41,19 +53,17 @@ final class ResolutionConfirmation {
         panel.level = LevelHUD.windowLevel
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         panel.setContentSize(host.sizeThatFits(in: NSSize(width: 1000, height: 1000)))
-        // The new mode changes the screen's frame, so look the screen up now.
-        let screen = ScreenInfo.online().first { $0.displayID == displayID }?.screen ?? NSScreen.main
-        if let frame = screen?.frame {
-            panel.setFrameOrigin(NSPoint(x: frame.midX - panel.frame.width / 2,
-                                         y: frame.midY - panel.frame.height / 2))
-        }
-        panel.orderFrontRegardless()
         self.panel = panel
+        center()
+        panel.orderFrontRegardless()
+        panel.makeKey()
+        // The screen's frame may still be the old one right after a mode change; settle it next turn.
+        Task { @MainActor [weak self] in self?.center() }
 
         observer = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.displayMayBeGone() }
+            MainActor.assumeIsolated { self?.displayMayBeGone(); self?.center() }
         }
 
         let countdown = ResolutionCountdown(startedAt: Date())
@@ -61,7 +71,7 @@ final class ResolutionConfirmation {
             while !Task.isCancelled {
                 let now = Date()
                 if countdown.shouldRevert(at: now) {
-                    self?.revert()
+                    self?.startRevert()
                     return
                 }
                 self?.model.remaining = countdown.remaining(at: now)
@@ -70,14 +80,48 @@ final class ResolutionConfirmation {
         }
     }
 
+    private func center() {
+        guard let panel, let displayID else { return }
+        let screen = ScreenInfo.online().first { $0.displayID == displayID }?.screen ?? NSScreen.main
+        guard let frame = screen?.frame else { return }
+        panel.setFrameOrigin(NSPoint(x: frame.midX - panel.frame.width / 2,
+                                     y: frame.midY - panel.frame.height / 2))
+    }
+
     private func displayMayBeGone() {
         guard let displayID, !ScreenInfo.online().contains(where: { $0.displayID == displayID }) else { return }
         close()
     }
 
-    private func revert() {
-        if let displayID { DisplayModes.apply(revertModeID, to: displayID) }
+    /// Commits the new mode permanently and closes. If that fails the mode lasts for this app run only.
+    private func keepNow() {
+        if let displayID, panel != nil,
+           !DisplayModes.apply(keepModeID, to: displayID, permanently: true) {
+            Self.log.error("Could not make mode \(self.keepModeID) permanent; it lasts until the app quits")
+        }
         close()
+    }
+
+    /// Goes back to the previous mode. A failed revert keeps the prompt open and retries, because closing
+    /// would leave the unwanted mode with nothing on screen to undo it.
+    private func startRevert() {
+        guard let displayID, !model.isReverting else { return }
+        model.isReverting = true
+        model.remaining = 0
+        countdownTask?.cancel()
+        let modeID = revertModeID
+        countdownTask = Task { [weak self] in
+            for attempt in 1...8 {
+                if DisplayModes.apply(modeID, to: displayID, permanently: true) {
+                    self?.close()
+                    return
+                }
+                Self.log.error("Revert to mode \(modeID) failed (attempt \(attempt))")
+                try? await Task.sleep(for: .seconds(1))
+                if Task.isCancelled { return }
+            }
+            self?.close()
+        }
     }
 
     private func close() {
@@ -100,7 +144,7 @@ private struct ResolutionConfirmationView: View {
         VStack(spacing: 12) {
             Text("Keep this resolution?")
                 .font(.system(size: 14, weight: .semibold))
-            Text("Revert in \(model.remaining) s")
+            Text(model.isReverting ? "Reverting…" : "Revert in \(model.remaining) s")
                 .font(.system(size: 12))
                 .monospacedDigit()
                 .foregroundStyle(.secondary)

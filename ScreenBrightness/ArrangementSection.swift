@@ -3,12 +3,10 @@ import SwiftUI
 /// A small map of the connected screens that can be dragged to rearrange them, with quick fixes for the
 /// usual mistakes. Hidden unless two or more screens (mirrored sets count once) are connected.
 struct ArrangementSection: View {
-    let controller: BrightnessController
-
     private static let mapSize = CGSize(width: 288, height: 120)
     private static let failure = "macOS didn't accept that arrangement."
 
-    @State private var frames: [ScreenFrame] = []
+    @State private var frames: [ScreenFrame]
     @State private var names: [UInt32: String] = [:]
     @State private var selected: UInt32?
     @State private var drag: (id: UInt32, translation: CGSize)?
@@ -16,12 +14,18 @@ struct ArrangementSection: View {
     @State private var messageToken = 0
     @State private var window: NSWindow?
 
+    init() {
+        _frames = State(initialValue: DisplayArrangement.current())
+    }
+
     private var space: ArrangementMapSpace {
         ArrangementMapSpace(frames: frames.map(\.frame), size: Self.mapSize)
     }
 
     var body: some View {
-        Group {
+        // The zero-height anchor keeps the lifecycle modifiers alive while the section is hidden.
+        ZStack {
+            Color.clear.frame(height: 0)
             if frames.count >= 2 {
                 VStack(alignment: .leading, spacing: 16) {
                     Divider()
@@ -40,6 +44,8 @@ struct ArrangementSection: View {
                 }
             }
         }
+        // Cancels the menu's row spacing while the section is hidden.
+        .padding(.top, frames.count >= 2 ? 0 : -16)
         .background(WindowReader(window: $window))
         .onAppear(perform: reload)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
@@ -109,11 +115,11 @@ struct ArrangementSection: View {
     }
 
     private func drop(_ screen: ScreenFrame, translation: CGSize, space: ArrangementMapSpace) {
-        let delta = space.globalDelta(forMapDelta: translation)
-        let proposed = CGPoint(x: screen.frame.minX + delta.width, y: screen.frame.minY + delta.height)
+        let proposed = space.proposedOrigin(for: screen.frame, mapTranslation: translation)
         let result = ArrangementLayout.snapped(moving: screen.id, to: proposed, in: frames)
         // The tile stays where it was dropped until the new arrangement is known, so a refusal can animate it back.
-        if commit(result) {
+        let applied = commit(result)
+        if applied && result != frames {
             drag = nil
         } else {
             withAnimation(.snappy) { drag = nil }
@@ -177,7 +183,12 @@ struct ArrangementSection: View {
     /// Applies `result` if it is a valid, changed arrangement. Returns false and shows the failure message when
     /// the layout is invalid or macOS refuses it; returns true when applied or when nothing needed to change.
     @discardableResult
-    private func commit(_ result: [ScreenFrame]) -> Bool {
+    private func commit(_ unrounded: [ScreenFrame]) -> Bool {
+        // Whole points, because that is all apply sends: validate exactly what will be applied.
+        let result = unrounded.map {
+            ScreenFrame(id: $0.id, frame: CGRect(x: $0.frame.minX.rounded(), y: $0.frame.minY.rounded(),
+                                                 width: $0.frame.width, height: $0.frame.height))
+        }
         guard result != frames else { return true }
         guard ArrangementLayout.isValid(result), DisplayArrangement.apply(result) else {
             show(Self.failure)
@@ -200,6 +211,7 @@ struct ArrangementSection: View {
 
     private func reload() {
         let current = DisplayArrangement.current()
+        drag = nil
         frames = current
         names = Dictionary(ScreenInfo.online().map { ($0.displayID, $0.name) }, uniquingKeysWith: { first, _ in first })
         if selected == nil || !current.contains(where: { $0.id == selected }) {

@@ -27,13 +27,15 @@ struct ArrangementMapSpace: Equatable, Sendable {
                width: global.width * scale, height: global.height * scale)
     }
 
-    func globalOrigin(forMapOrigin point: CGPoint) -> CGPoint {
-        CGPoint(x: (point.x - offset.x) / scale + unionOrigin.x, y: (point.y - offset.y) / scale + unionOrigin.y)
-    }
-
     /// A drag distance in the map, as the distance it stands for on the real screens.
     func globalDelta(forMapDelta delta: CGSize) -> CGSize {
         CGSize(width: delta.width / scale, height: delta.height / scale)
+    }
+
+    /// Where a dragged screen's origin lands in global coordinates, given its frame and the drag distance in the map.
+    func proposedOrigin(for frame: CGRect, mapTranslation: CGSize) -> CGPoint {
+        let delta = globalDelta(forMapDelta: mapTranslation)
+        return CGPoint(x: frame.minX + delta.width, y: frame.minY + delta.height)
     }
 }
 

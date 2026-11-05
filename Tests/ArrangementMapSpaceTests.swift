@@ -30,12 +30,14 @@ import Testing
         #expect(space.mapRect(for: CGRect(x: -1000, y: 0, width: 1000, height: 500)).minX == 0)
     }
 
-    @Test func globalOriginInvertsTheMapping() {
+    @Test func proposedOriginAddsTheScaledDragToTheFrameOrigin() {
+        // Scale 0.1 and a frame left of main: a 10 pt drag right and 5 pt up is 100 pt right and 50 pt up.
         let space = ArrangementMapSpace(
-            frames: [CGRect(x: 0, y: 0, width: 1440, height: 900), CGRect(x: 1440, y: 0, width: 1440, height: 900)],
+            frames: [CGRect(x: -1440, y: -200, width: 1440, height: 900), CGRect(x: 0, y: 0, width: 1440, height: 900)],
             size: size)
-        let mapped = space.mapRect(for: CGRect(x: 1440, y: 0, width: 1440, height: 900))
-        #expect(space.globalOrigin(forMapOrigin: mapped.origin) == CGPoint(x: 1440, y: 0))
+        let origin = space.proposedOrigin(for: CGRect(x: -1440, y: -200, width: 1440, height: 900),
+                                          mapTranslation: CGSize(width: 10, height: -5))
+        #expect(origin == CGPoint(x: -1340, y: -250))
     }
 
     @Test func translationConvertsByScaleOnly() {

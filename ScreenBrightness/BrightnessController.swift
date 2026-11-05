@@ -39,19 +39,11 @@ final class BrightnessController {
             .map { screens[$0] }
     }
 
-    // Forwards to the main screen, for the single-screen menu, the menu bar icon and the intents.
+    // Forwards to the main screen, for the menu bar icon and the intents.
     var status: Status { mainScreen?.status ?? .unavailable }
     var display: ScreenInfo? { mainScreen?.info }
     /// See `BrightnessLevel`: 0…100 is hardware brightness, below 0 is extra (software) dimming.
     var level: Double { mainScreen?.level ?? 50 }
-    var capabilities: MonitorCapabilities? { mainScreen?.capabilities }
-    var currentInput: MonitorInput? { mainScreen?.currentInput }
-    var contrast: Double? { mainScreen?.contrast }
-    var colorPreset: ColorPreset? { mainScreen?.colorPreset }
-    var volume: Double? { mainScreen?.volume }
-    var isMuted: Bool { mainScreen?.isMuted ?? false }
-    var changeIgnored: Bool { mainScreen?.changeIgnored ?? false }
-    var isHDRActive: Bool { mainScreen?.isHDRActive ?? false }
 
     /// Sound is playing through the monitor, so its volume is ours to control.
     private(set) var isMonitorAudioActive = false
@@ -69,8 +61,6 @@ final class BrightnessController {
         didSet { UserDefaults.standard.set(schedulePausedUntil, forKey: "schedulePausedUntil") }
     }
 
-    var inputs: [MonitorInput] { mainScreen?.inputs ?? [] }
-    var colorPresets: [ColorPreset] { mainScreen?.colorPresets ?? [] }
     /// Every colour preset any screen lists, for choosing what a brightness preset switches to.
     var presetColorChoices: [ColorPreset] {
         var seen = Set<Int>()
@@ -479,12 +469,6 @@ final class BrightnessController {
 
     // MARK: Colour, volume and contrast
 
-    // The menu's monitor controls act on the main screen until it shows every screen.
-
-    func setColorPreset(_ preset: ColorPreset) {
-        mainScreen?.setColorPreset(preset)
-    }
-
     private func applyColor(of preset: Preset, to screen: ScreenController) {
         guard let code = preset.colorPreset, code != screen.colorPreset?.code,
               let color = screen.colorPresets.first(where: { $0.code == code }) else { return }
@@ -498,20 +482,8 @@ final class BrightnessController {
         updateSchedule()
     }
 
-    func setContrast(_ value: Double) {
-        mainScreen?.setContrast(value)
-    }
-
-    func setVolume(_ value: Double) {
-        mainScreen?.setVolume(value)
-    }
-
-    func setMuted(_ muted: Bool) {
-        mainScreen?.setMuted(muted)
-    }
-
     /// The monitor the volume keys drive: the first one with volume control.
-    private var volumeScreen: ScreenController? {
+    var volumeScreen: ScreenController? {
         screens.first { $0.capabilities?.supports(.volume) == true }
     }
 

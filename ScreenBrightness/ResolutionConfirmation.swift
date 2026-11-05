@@ -30,10 +30,17 @@ final class ResolutionConfirmation {
 
     /// Whether a prompt is open.
     var isAsking: Bool { panel != nil }
+    /// True while a failed revert is being retried. New resolution changes are refused then.
+    var isReverting: Bool { model.isReverting }
+
+    /// Commits the change a still-open prompt is asking about, as if Keep was pressed. Does nothing
+    /// while reverting: the user rejected that mode, so it must never be made permanent.
+    func acceptPending() { keepNow() }
 
     /// Shows the prompt on `displayID`. `keep` is the mode just applied app-only; pressing Keep commits it
     /// permanently. A prompt that is already open is accepted first.
     func ask(on displayID: CGDirectDisplayID, keep keepID: Int32, revertTo modeID: Int32) {
+        guard !model.isReverting else { return }
         keepNow()
         self.displayID = displayID
         keepModeID = keepID
@@ -95,6 +102,7 @@ final class ResolutionConfirmation {
 
     /// Commits the new mode permanently and closes. If that fails the mode lasts for this app run only.
     private func keepNow() {
+        guard !model.isReverting else { return }
         if let displayID, panel != nil,
            !DisplayModes.apply(keepModeID, to: displayID, permanently: true) {
             Self.log.error("Could not make mode \(self.keepModeID) permanent; it lasts until the app quits")
@@ -120,6 +128,7 @@ final class ResolutionConfirmation {
                 try? await Task.sleep(for: .seconds(1))
                 if Task.isCancelled { return }
             }
+            // Gave up: the rejected mode now lasts only until the app quits, because it was applied app-only.
             self?.close()
         }
     }
@@ -132,6 +141,7 @@ final class ResolutionConfirmation {
         panel?.orderOut(nil)
         panel = nil
         displayID = nil
+        model.isReverting = false
     }
 }
 
@@ -151,6 +161,7 @@ private struct ResolutionConfirmationView: View {
             HStack(spacing: 10) {
                 Button("Revert", action: revert)
                 Button("Keep", action: keep)
+                    .disabled(model.isReverting)
                     .keyboardShortcut(.defaultAction)
             }
             .controlSize(.large)

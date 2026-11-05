@@ -188,7 +188,11 @@ private struct ResolutionRow: View {
     }
 
     private func choose(_ step: DisplayModeInfo) {
-        guard step.id != currentID, let previous = DisplayModes.current(for: displayID) else { return }
+        // Refused while a failed revert is retrying, so the rejected mode is never committed.
+        guard step.id != currentID, !confirmation.isReverting else { return }
+        // Accept any open prompt (this or another display) first, so `previous` is the mode just kept.
+        confirmation.acceptPending()
+        guard let previous = DisplayModes.current(for: displayID) else { return }
         // App-only until the user presses Keep, so quitting or crashing during the prompt restores the old mode.
         guard DisplayModes.apply(step.id, to: displayID, permanently: false) else { return }
         currentID = step.id

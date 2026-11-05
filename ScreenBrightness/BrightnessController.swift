@@ -138,6 +138,8 @@ final class BrightnessController {
     let sunLocation = SunLocation()
 
     @ObservationIgnored private let hud = LevelHUD()
+    /// One "Keep this resolution?" prompt at a time, shared by every screen.
+    @ObservationIgnored let resolutionConfirmation = ResolutionConfirmation()
     @ObservationIgnored private let hotkeys = HotkeyCenter()
     /// Where the main screen's level is heading, which runs ahead of `level` during a fade.
     private var targetLevel: Double { mainScreen?.targetLevel ?? 50 }

@@ -99,6 +99,7 @@ targets:
       - ScreenBrightness/ArrangementLayout.swift
       - ScreenBrightness/DDCServiceMatcher.swift
       - ScreenBrightness/DisplayModeSelection.swift
+      - ScreenBrightness/ResolutionCountdown.swift
       - ScreenBrightness/ScreenRoster.swift
       - ScreenBrightness/ScreenSelection.swift
       - ScreenBrightness/MonitorCapabilities.swift

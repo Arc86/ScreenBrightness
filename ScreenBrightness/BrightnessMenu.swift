@@ -118,6 +118,7 @@ private struct ScreenBlock<Shared: View>: View {
                                  minimum: controller.minimumLevel,
                                  onChange: { controller.setLevel($0, on: screen) })
                     .disabled(screen.status != .ready)
+                ResolutionRow(displayID: screen.info.displayID, confirmation: controller.resolutionConfirmation)
                 if !isCollapsible {
                     shared
                 }
@@ -132,6 +133,65 @@ private struct ScreenBlock<Shared: View>: View {
             }
         }
         .animation(.snappy(duration: 0.2), value: isCollapsed)
+    }
+}
+
+/// "Larger Text" to "More Space": one small round button per resolution step. Hidden when the screen
+/// offers fewer than two steps.
+private struct ResolutionRow: View {
+    let displayID: CGDirectDisplayID
+    let confirmation: ResolutionConfirmation
+
+    @State private var steps: [DisplayModeInfo] = []
+    @State private var currentID: Int32?
+
+    var body: some View {
+        Group {
+            if steps.count >= 2 {
+                HStack(spacing: 8) {
+                    Text("Larger Text")
+                    Spacer(minLength: 0)
+                    ForEach(steps, id: \.id) { step in
+                        Button { choose(step) } label: {
+                            Circle()
+                                .fill(step.id == currentID ? Color.primary : Color.clear)
+                                .overlay(Circle().strokeBorder(Color.primary.opacity(0.5), lineWidth: 1))
+                                .frame(width: 10, height: 10)
+                                .padding(3)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("Looks like \(step.width) × \(step.height)")
+                    }
+                    Spacer(minLength: 0)
+                    Text("More Space")
+                }
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+            }
+        }
+        .onAppear(perform: reload)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
+            reload()
+        }
+    }
+
+    private func reload() {
+        guard let current = DisplayModes.current(for: displayID),
+              let native = DisplayModes.native(for: displayID) else {
+            steps = []
+            return
+        }
+        currentID = current.id
+        steps = DisplayModeSelection.steps(from: DisplayModes.all(for: displayID), current: current,
+                                           nativeWidth: native.width, nativeHeight: native.height)
+    }
+
+    private func choose(_ step: DisplayModeInfo) {
+        guard step.id != currentID, let previous = DisplayModes.current(for: displayID) else { return }
+        guard DisplayModes.apply(step.id, to: displayID) else { return }
+        currentID = step.id
+        confirmation.ask(on: displayID, revertTo: previous.id)
     }
 }
 

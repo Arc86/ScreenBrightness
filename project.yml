@@ -97,6 +97,7 @@ targets:
       - ScreenBrightness/DDCProtocol.swift
       - ScreenBrightness/BrightnessLevel.swift
       - ScreenBrightness/ArrangementLayout.swift
+      - ScreenBrightness/ArrangementMapSpace.swift
       - ScreenBrightness/DDCServiceMatcher.swift
       - ScreenBrightness/DisplayModeSelection.swift
       - ScreenBrightness/ResolutionCountdown.swift

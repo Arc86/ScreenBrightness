@@ -47,7 +47,7 @@ struct BrightnessMenu: View {
                 sharedControls
             }
 
-            // ArrangementSection goes here (Task 9).
+            ArrangementSection(controller: controller)
 
             if !controller.inputTap.isTrusted {
                 Divider()

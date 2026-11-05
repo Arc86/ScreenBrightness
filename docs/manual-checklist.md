@@ -8,6 +8,11 @@ Build and launch a Debug build first. To watch the log:
 log stream --predicate 'subsystem == "com.jespermol.ScreenBrightness"'
 ```
 
+Two checks matter most:
+
+- [ ] With an external monitor connected, the log shows "N DDC services, M matched" (one monitor: 1 and 1).
+- [ ] Toggling "Automatically adjust brightness" in System Settings › Displays is noticed by the app (see group 1).
+
 ## 1. MacBook alone
 
 ### Built-in screen
@@ -25,7 +30,6 @@ log stream --predicate 'subsystem == "com.jespermol.ScreenBrightness"'
 ## 2. MacBook and one external monitor
 
 ### Matching and the log
-- [ ] The log shows "N DDC services, M matched" with N and M both 1.
 - [ ] The external's slider moves the external. The built-in's slider moves the built-in.
 - [ ] Open the menu. Expect one block per screen, collapsed by default, and the state remembered after relaunch.
 
@@ -37,7 +41,7 @@ log stream --predicate 'subsystem == "com.jespermol.ScreenBrightness"'
 - [ ] Volume keys with sound through the monitor. The monitor's volume changes and the HUD shows there.
 
 ### Presets, schedule and idle
-- [ ] Auto-brightness **off**: apply a preset. Both screens fade to its level; colour changes only on the monitor that lists it.
+- [ ] Auto-brightness **off**: apply a preset. Both screens fade to its level; color changes only on the monitor that lists it.
 - [ ] Auto-brightness **on**: apply a preset. Only the external changes.
 - [ ] Set a short idle time. Both screens fade to 0 and each returns to its own earlier level on input.
 - [ ] Press F2 on one screen while idle-dimmed. The other screen comes back too.
@@ -49,11 +53,11 @@ log stream --predicate 'subsystem == "com.jespermol.ScreenBrightness"'
 - [ ] Quit the app. Both return to normal.
 
 ### Menu
-- [ ] Expand a block. Contrast, colour and input show for that screen only.
+- [ ] Expand a block. Contrast, color and input show for that screen only.
 - [ ] The volume row shows only in the block whose monitor carries the audio.
 - [ ] Unavailable and HDR-locked notices appear in the right block.
 - [ ] With many screens or a small display, the menu scrolls instead of overflowing.
-- [ ] Picking an sRGB-style colour preset: about 1.5 s later the brightness re-reads and the state catches up.
+- [ ] Picking an sRGB-style color preset: about 1.5 s later the brightness re-reads and the state catches up.
 
 ### Resolution (Larger Text ↔ More Space)
 - [ ] The row appears under the slider on each screen with several steps. Each step changes that screen's resolution.
@@ -82,11 +86,11 @@ log stream --predicate 'subsystem == "com.jespermol.ScreenBrightness"'
 - [ ] The log shows "1 DDC services, 1 matched".
 - [ ] The menu looks like `docs/menu.png`: monitor name, no chevron, no extra dividers.
 - [ ] The slider moves the monitor smoothly and the menu bar icon follows.
-- [ ] Presets fade and apply their colour preset.
+- [ ] Presets fade and apply their color preset.
 - [ ] F1/F2, ⌥⇧ fine steps, custom shortcuts and icon scrolling change the monitor. The HUD shows there.
 
 ### Controls and state
-- [ ] Contrast, colour preset and input switching work. Volume and mute work with audio through the monitor.
+- [ ] Contrast, color preset and input switching work. Volume and mute work with audio through the monitor.
 - [ ] Below 0% dimming survives a relaunch.
 - [ ] On first launch after upgrading, `defaults read com.jespermol.ScreenBrightness | grep extraDim` shows `extraDimLevel.<vendor>-<product>-<serial>` and no plain `extraDimLevel`.
 - [ ] Turn "Allow extra dimming" off while below 0. The level goes to 0 and the dimming clears.

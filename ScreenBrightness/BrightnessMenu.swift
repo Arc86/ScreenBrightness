@@ -8,10 +8,14 @@ struct BrightnessMenu: View {
     /// Bumped whenever the screen layout may have changed (including mirroring toggles, which keep the screen
     /// count), so the arrangement gate below is re-evaluated and the section is rebuilt with fresh frames.
     @State private var arrangementGeneration = 0
+    @State private var window: NSWindow?
+    /// The usable height of the screen this window opens on. Not `NSScreen.main`: that's the screen of
+    /// whichever app had focus, which can be a taller monitor than the one under the clicked icon.
+    @State private var screenHeight: CGFloat?
 
     /// Tall menus (many screens) scroll instead of running off the display.
     private var maximumHeight: CGFloat {
-        (NSScreen.main?.visibleFrame.height ?? 800) * 0.85
+        (screenHeight ?? NSScreen.main?.visibleFrame.height ?? 800) * 0.85
     }
 
     var body: some View {
@@ -24,14 +28,25 @@ struct BrightnessMenu: View {
             }
         }
         .frame(width: 320)
+        .background(WindowReader(window: $window))
+        .onChange(of: window) { updateScreenHeight() }
         // The window is reused between openings, so resync with the monitor each time it is shown.
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { notification in
+            if notification.object as? NSWindow === window { updateScreenHeight() }
             Task { await controller.refresh() }
             arrangementGeneration += 1
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didChangeScreenNotification)) { notification in
+            if notification.object as? NSWindow === window { updateScreenHeight() }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
             arrangementGeneration += 1
         }
+    }
+
+    private func updateScreenHeight() {
+        guard let screen = window?.screen else { return }
+        screenHeight = screen.visibleFrame.height
     }
 
     private var content: some View {

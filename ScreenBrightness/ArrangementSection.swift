@@ -120,40 +120,45 @@ struct ArrangementSection: View {
         return ArrangementLayout.neighbor(of: selected, in: frames)
     }
 
+    /// One row of three equal buttons; the tooltips carry the longer explanations.
     private var actions: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 6) { swapButton; alignButton; mainMenu }
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 6) { swapButton; alignButton }
-                mainMenu
-            }
+        HStack(spacing: 6) {
+            swapButton
+            alignButton
+            mainMenu
         }
         .controlSize(.small)
         .font(.system(size: 11))
     }
 
     private var swapButton: some View {
-        Button("⇄ Swap left/right") {
+        Button {
             guard let selected, let neighbor else { return }
             commit(ArrangementLayout.swapped(selected, neighbor, in: frames))
+        } label: {
+            ActionLabel(title: "Swap", systemImage: "arrow.left.arrow.right")
         }
         .disabled(neighbor == nil)
-        .help("Swap the selected screen with its neighbour")
+        .help("Swap the selected screen with its left or right neighbour")
     }
 
     private var alignButton: some View {
-        Button("⤓ Align bottoms") { commit(ArrangementLayout.bottomsAligned(frames)) }
-            .help("Line up the bottom edges of the side-by-side screens")
+        Button { commit(ArrangementLayout.bottomsAligned(frames)) } label: {
+            ActionLabel(title: "Align", systemImage: "arrow.down.to.line")
+        }
+        .help("Line up the bottom edges of the side-by-side screens")
     }
 
     private var mainMenu: some View {
-        Menu("★ Make main…") {
+        Menu {
             ForEach(frames, id: \.id) { screen in
                 Button(names[screen.id] ?? "Display") { makeMain(screen.id) }
                     .disabled(screen.frame.origin == .zero)
             }
+        } label: {
+            ActionLabel(title: "Make Main", systemImage: "menubar.rectangle")
         }
-        .fixedSize()
+        .menuIndicator(.hidden)
         .help("Move the menu bar and Dock to another screen")
     }
 
@@ -208,7 +213,21 @@ struct ArrangementSection: View {
 }
 
 /// Hands back the window that hosts the view.
-private struct WindowReader: NSViewRepresentable {
+/// An icon over a short title, filling its share of the row.
+private struct ActionLabel: View {
+    let title: LocalizedStringKey
+    let systemImage: String
+
+    var body: some View {
+        Label(title, systemImage: systemImage)
+            .labelStyle(.titleAndIcon)
+            .lineLimit(1)
+            .frame(maxWidth: .infinity)
+    }
+}
+
+/// Hands back the window a view sits in, once it has one.
+struct WindowReader: NSViewRepresentable {
     @Binding var window: NSWindow?
 
     func makeNSView(context: Context) -> NSView {

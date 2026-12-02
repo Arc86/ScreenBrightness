@@ -128,6 +128,10 @@ private struct ScreenBlock<Shared: View>: View {
     }
 
     private var showsControls: Bool { !isCollapsible || !isCollapsed }
+    /// The built-in screen (and monitors that report nothing) have no controls to expand.
+    private var hasControls: Bool {
+        screen.status == .ready && screen.showsThisMac && MonitorControls.hasContent(screen: screen, controller: controller)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -136,7 +140,7 @@ private struct ScreenBlock<Shared: View>: View {
                        status: screen.status,
                        level: screen.level,
                        isHDRActive: screen.isHDRActive,
-                       isExpanded: isCollapsible && screen.status == .ready ? Binding(
+                       isExpanded: isCollapsible && hasControls ? Binding(
                            get: { !isCollapsed },
                            set: { isCollapsed = !$0 }) : nil)
 
@@ -159,7 +163,7 @@ private struct ScreenBlock<Shared: View>: View {
                 }
             }
 
-            if screen.status == .ready, screen.showsThisMac, showsControls {
+            if hasControls, showsControls {
                 Divider()
                 MonitorControls(screen: screen, controller: controller)
             }
@@ -639,6 +643,14 @@ private struct KeyAccessRow: View {
 private struct MonitorControls: View {
     let screen: ScreenController
     let controller: BrightnessController
+
+    /// Whether any row below would show. Keep in step with `body`.
+    static func hasContent(screen: ScreenController, controller: BrightnessController) -> Bool {
+        screen.contrast != nil
+            || !screen.colorPresets.isEmpty
+            || (controller.isMonitorAudioActive && controller.volumeScreen === screen && screen.volume != nil)
+            || !screen.inputs.isEmpty
+    }
 
     var body: some View {
         VStack(spacing: 10) {

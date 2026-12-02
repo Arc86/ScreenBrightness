@@ -34,7 +34,8 @@ final class BrightnessController {
     /// The screens presets, the schedule and idle dimming act on: every ready screen, minus the built-in
     /// one unless macOS's auto-brightness for it is known to be off.
     var sharedScreens: [ScreenController] {
-        let candidates = screens.map { (isBuiltIn: $0.info.isBuiltIn, isReady: $0.status == .ready) }
+        // A monitor showing another computer is left alone (see `InputOwnership`).
+        let candidates = screens.map { (isBuiltIn: $0.info.isBuiltIn, isReady: $0.status == .ready && $0.showsThisMac) }
         return ScreenSelection.shared(candidates, autoBrightness: BuiltInBrightness.isAutoBrightnessEnabled)
             .map { screens[$0] }
     }
@@ -150,6 +151,11 @@ final class BrightnessController {
     @ObservationIgnored private var idleRestoreLevels: [CGDirectDisplayID: Double] = [:]
     @ObservationIgnored private var idleTimer: Timer?
     @ObservationIgnored private var scheduleTimer: Timer?
+    /// The latest level asked for on a screen whose input is being re-read; applied once the reading is in.
+    @ObservationIgnored private var pendingLevels: [CGDirectDisplayID: (value: Double, animated: Bool, showHUD: Bool)] = [:]
+    /// How old an input reading may be before a change re-reads it. The other computer's user can
+    /// switch the monitor over at any moment.
+    private static let inputMaxAge: TimeInterval = 3
     /// The entry the schedule last faded into, and the level each screen's fade started from.
     @ObservationIgnored private var activeScheduleEntryID: UUID?
     @ObservationIgnored private var scheduleFadeStart: [CGDirectDisplayID: Double] = [:]
@@ -212,7 +218,7 @@ final class BrightnessController {
         sunLocation.onChange = { [weak self] in self?.updateSchedule() }
         if schedule.isEnabled && schedule.usesSun { sunLocation.updateIfNeeded() }
         scheduleTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.updateSchedule() }
+            MainActor.assumeIsolated { self?.scheduleTick() }
         }
         scheduleIdleCheck(after: 5)
         Task { await refresh() }
@@ -251,6 +257,22 @@ final class BrightnessController {
 
     /// A deliberate change by the user on one screen, from the menu, keys, shortcuts or scrolling.
     func setLevel(_ value: Double, on screen: ScreenController, animated: Bool = false, showHUD: Bool = false) {
+        guard screen.isInputFresh(maxAge: Self.inputMaxAge) else {
+            // Re-read the input first. Changes that arrive meanwhile (a slider drag) keep only the latest.
+            let isWaiting = pendingLevels[screen.id] != nil
+            pendingLevels[screen.id] = (value, animated, showHUD)
+            guard !isWaiting else { return }
+            Task {
+                await screen.checkInput(maxAge: Self.inputMaxAge)
+                guard let pending = self.pendingLevels.removeValue(forKey: screen.id) else { return }
+                self.setLevel(pending.value, on: screen, animated: pending.animated, showHUD: pending.showHUD)
+            }
+            return
+        }
+        guard screen.showsThisMac else {
+            if showHUD { showOtherInputHUD(for: screen) }
+            return
+        }
         // Any deliberate change ends an idle dim: the other screens come back, this one takes the new level.
         endIdleDim(except: [screen.id])
         // A manual change on any screen pauses the schedule, so it doesn't overwrite the change.
@@ -261,6 +283,13 @@ final class BrightnessController {
 
     /// Fades every shared screen to the preset's level, and sets its colour on the monitors that list it.
     func apply(preset: Preset) {
+        Task {
+            await checkInputs(maxAge: Self.inputMaxAge)
+            applyNow(preset)
+        }
+    }
+
+    private func applyNow(_ preset: Preset) {
         let shared = sharedScreens
         guard !shared.isEmpty else { return }
         endIdleDim(except: Set(shared.map(\.id)))
@@ -305,6 +334,26 @@ final class BrightnessController {
         setLevel(screen.targetLevel + change, on: screen, showHUD: true)
     }
 
+    /// A key or scroll on a monitor that's showing another computer: say so instead of changing it.
+    private func showOtherInputHUD(for screen: ScreenController) {
+        let input = screen.currentInput?.name ?? "another input"
+        hud.show(LevelHUD.Content(
+            systemImage: "cable.connector.horizontal",
+            title: "\(screen.info.name) is on \(input)",
+            fraction: 0,
+            value: 0,
+            valueText: "–"), on: screen.info.screen)
+    }
+
+    /// Re-reads which input each monitor shows (all of them, or `targets`), unless read within `maxAge`.
+    private func checkInputs(of targets: [ScreenController]? = nil, maxAge: TimeInterval) async {
+        await withTaskGroup(of: Void.self) { group in
+            for screen in targets ?? screens {
+                group.addTask { await screen.checkInput(maxAge: maxAge) }
+            }
+        }
+    }
+
     private func showLevelHUD(for screen: ScreenController) {
         let target = screen.targetLevel
         hud.show(LevelHUD.Content(
@@ -320,11 +369,13 @@ final class BrightnessController {
     private func scheduleIdleCheck(after interval: TimeInterval) {
         idleTimer?.invalidate()
         idleTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: false) { [weak self] _ in
-            MainActor.assumeIsolated { self?.checkIdle() }
+            MainActor.assumeIsolated {
+                Task { await self?.checkIdle() }
+            }
         }
     }
 
-    private func checkIdle() {
+    private func checkIdle() async {
         var idleSeconds = SystemStatus.secondsSinceLastInput() ?? 0
         var threshold = Double(idleMinutes * 60)
         #if DEBUG
@@ -348,6 +399,8 @@ final class BrightnessController {
         }
 
         if dimsWhenIdle, idleSeconds >= threshold {
+            // While this Mac sits idle, someone may be working on another computer on the same monitor.
+            await checkInputs(maxAge: 0)
             let shared = sharedScreens
             if !shared.isEmpty {
                 idleDimBlockers = SystemStatus.appsPreventingDisplaySleep()
@@ -373,12 +426,28 @@ final class BrightnessController {
         isIdleDimmed = false
         let restores = ScreenSelection.idleRestores(saved: idleRestoreLevels, online: screens.map(\.id), except: excluded)
         idleRestoreLevels = [:]
-        for restore in restores {
-            screens.first { $0.id == restore.id }?.changeLevel(to: restore.level, duration: 0.3)
+        let targets = restores.compactMap { restore in
+            screens.first { $0.id == restore.id }.map { (screen: $0, level: restore.level) }
+        }
+        guard !targets.isEmpty else { return }
+        // Input on this Mac doesn't mean the monitor shows it: with a shared keyboard the monitor may
+        // be on the other computer, which this Mac must leave alone.
+        Task {
+            await checkInputs(of: targets.map(\.screen), maxAge: 0)
+            for target in targets { target.screen.changeLevel(to: target.level, duration: 0.3) }
         }
     }
 
     // MARK: Schedule
+
+    /// The 30-second timer: re-reads the monitors' inputs before the schedule writes to them.
+    private func scheduleTick() {
+        guard schedule.isEnabled else { return updateSchedule() }
+        Task {
+            await checkInputs(maxAge: 25)
+            updateSchedule()
+        }
+    }
 
     /// Moves brightness towards where the schedule says it should be. Runs every 30 seconds,
     /// so a long transition creeps along a step at a time.
@@ -491,7 +560,7 @@ final class BrightnessController {
 
     /// Volume keys go to the monitor only while sound plays through it; otherwise macOS handles them.
     private func handleVolumeKey(_ key: SystemInputTap.VolumeKey, fine: Bool) -> Bool {
-        guard controlsMonitorVolume, let screen = volumeScreen,
+        guard controlsMonitorVolume, let screen = volumeScreen, screen.showsThisMac,
               SystemStatus.isOutputtingToDisplayAudio() else { return false }
         isMonitorAudioActive = true
         let step = fine ? BrightnessLevel.keyStep / 4 : BrightnessLevel.keyStep

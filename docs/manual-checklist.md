@@ -114,3 +114,24 @@ Two checks matter most:
 
 ### Unplugging
 - [ ] Unplug one mid-fade. No stray writes reach the other, and the other keeps working.
+
+## 5. Two Macs on one monitor (each on its own input, both running the app)
+
+Each Mac remembers the input it first sees while you're using it. Start with the monitor on Mac A, use Mac A for a moment, then switch the monitor to Mac B and use Mac B.
+
+### Learning
+- [ ] On each Mac, the menu shows no "Showing …" notice while the monitor is on that Mac.
+- [ ] Switch the monitor to the other Mac. The menu on the Mac you left (if it has another screen to show it on) says "Showing <other input>", the slider is greyed out and the monitor controls are gone.
+- [ ] If a Mac learned the wrong input, "This Mac Uses …" on that Mac fixes it, and it stays fixed after relaunch.
+
+### Hands off while the monitor shows the other Mac
+- [ ] Set a short idle time on Mac B and leave it alone while you work on Mac A. The monitor doesn't dim.
+- [ ] Schedule on, on Mac B. While you work on Mac A through a schedule change, the brightness and colour preset don't change.
+- [ ] Press F1/F2 on Mac B with its pointer on the monitor's screen. The HUD says "<monitor> is on <input>" and the monitor doesn't change.
+- [ ] Apply a preset on Mac B. The monitor doesn't change.
+- [ ] Volume keys on Mac B go to macOS, not the monitor.
+
+### Coming back
+- [ ] "Switch to <home input>" in the notice brings the monitor back, and the slider works again within a few seconds.
+- [ ] Switch back with the monitor's own buttons, then press F2 on that Mac. The first press works (it re-reads the input).
+- [ ] Mac B idle-dimmed the monitor, then you moved to Mac A with the monitor's buttons and touched Mac B's keyboard. The monitor stays as Mac A set it.

@@ -128,10 +128,13 @@ private struct ScreenBlock<Shared: View>: View {
             if screen.status == .unavailable {
                 UnavailableNotice(retry: { Task { await screen.refresh() } })
             } else {
+                if !screen.showsThisMac {
+                    OtherInputNotice(screen: screen)
+                }
                 BrightnessSlider(value: screen.level,
                                  minimum: controller.minimumLevel,
                                  onChange: { controller.setLevel($0, on: screen) })
-                    .disabled(screen.status != .ready)
+                    .disabled(screen.status != .ready || !screen.showsThisMac)
                 ResolutionRow(displayID: screen.info.displayID, confirmation: controller.resolutionConfirmation)
                 if !isCollapsible {
                     shared
@@ -141,7 +144,7 @@ private struct ScreenBlock<Shared: View>: View {
                 }
             }
 
-            if screen.status == .ready, showsControls {
+            if screen.status == .ready, screen.showsThisMac, showsControls {
                 Divider()
                 MonitorControls(screen: screen, controller: controller)
             }
@@ -433,6 +436,31 @@ private struct UnavailableNotice: View {
                    title: "The monitor didn't answer",
                    message: "Make sure DDC/CI is turned on in the monitor's settings menu.") {
             Button("Try Again", action: retry)
+        }
+    }
+}
+
+/// The monitor shows another computer, so this Mac leaves it alone. Offers a way back, and a way to
+/// correct the remembered input when the first reading was the other computer's.
+private struct OtherInputNotice: View {
+    let screen: ScreenController
+
+    var body: some View {
+        let current = screen.currentInput?.name ?? "another input"
+        let home = screen.homeInput?.name ?? "this Mac's input"
+        NoticeCard(systemImage: "cable.connector.horizontal", tint: .blue,
+                   title: "Showing \(current)",
+                   message: "This Mac is on \(home), so it leaves the monitor alone until it's switched back.") {
+            HStack {
+                if let homeInput = screen.homeInput {
+                    Button("Switch to \(homeInput.name)") {
+                        Task { await screen.switchInput(to: homeInput) }
+                    }
+                }
+                if let currentInput = screen.currentInput {
+                    Button("This Mac Uses \(currentInput.name)", action: screen.claimCurrentInput)
+                }
+            }
         }
     }
 }

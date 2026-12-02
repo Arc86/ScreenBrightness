@@ -29,6 +29,8 @@ final class ScreenController: Identifiable {
     private(set) var targetLevel: Double = 50
     private(set) var capabilities: MonitorCapabilities?
     private(set) var currentInput: MonitorInput?
+    /// The input this Mac is plugged into, learned from the first reading. See `InputOwnership`.
+    private(set) var homeInput: MonitorInput?
     /// 0…100, or nil when the monitor doesn't report it.
     private(set) var contrast: Double?
     /// The monitor's colour temperature preset, when it lists them.
@@ -44,6 +46,9 @@ final class ScreenController: Identifiable {
     @ObservationIgnored var onColorPresetSettled: (() -> Void)?
 
     var inputs: [MonitorInput] { capabilities?.inputs ?? [] }
+    var inputOwnership: InputOwnership { .state(home: homeInput?.code, current: currentInput?.code) }
+    /// False while the monitor shows another computer: then nothing but an input switch is sent.
+    var showsThisMac: Bool { inputOwnership.allowsWrites }
     var colorPresets: [ColorPreset] { capabilities?.colorPresets ?? [] }
 
     /// Nil for the built-in screen, which has no DDC link: no contrast, colour, volume or inputs.
@@ -58,8 +63,10 @@ final class ScreenController: Identifiable {
     @ObservationIgnored private var verifyTask: Task<Void, Never>?
     /// Cleared by `tearDown()`; after that nothing is written to the screen any more.
     @ObservationIgnored private var isActive = true
+    @ObservationIgnored private var inputCheckedAt: Date?
 
     private var extraDimKey: String { "extraDimLevel.\(info.unitKey)" }
+    private var homeInputKey: String { "homeInput.\(info.unitKey)" }
 
     init(info: ScreenInfo, settings: ScreenSettings) {
         self.info = info
@@ -71,6 +78,9 @@ final class ScreenController: Identifiable {
             let link = DDCLink(displayID: info.displayID)
             self.link = link
             backend = DDCBrightnessBackend(link: link)
+        }
+        if let code = UserDefaults.standard.object(forKey: homeInputKey) as? Int {
+            homeInput = MonitorInput(code: code)
         }
     }
 
@@ -126,10 +136,8 @@ final class ScreenController: Identifiable {
     }
 
     private func refreshMonitorControls() async {
+        await readInput()
         guard let capabilities, let link, isActive else { return }
-        if !capabilities.inputs.isEmpty, let input = await link.read(.input) {
-            currentInput = capabilities.inputs.first { $0.code == input.current } ?? MonitorInput(code: input.current)
-        }
         if capabilities.supports(.contrast), let reading = await link.read(.contrast) {
             contrast = percent(reading)
         }
@@ -165,7 +173,7 @@ final class ScreenController: Identifiable {
 
     /// Moves to `value`, clamped to the allowed range, fading over `duration` when smooth transitions are on.
     func changeLevel(to value: Double, duration: Double) {
-        guard isActive else { return }
+        guard isActive, showsThisMac else { return }
         let target = min(max(value, settings.minimumLevel), 100)
         targetLevel = target
         fadeTask?.cancel()
@@ -189,7 +197,7 @@ final class ScreenController: Identifiable {
     }
 
     private func applyLevel(_ value: Double) {
-        guard isActive else { return }
+        guard isActive, showsThisMac else { return }
         changeGeneration += 1
         level = value
 
@@ -230,7 +238,7 @@ final class ScreenController: Identifiable {
     // MARK: Colour, volume and contrast
 
     func setColorPreset(_ preset: ColorPreset) {
-        guard isActive, let link, colorPresets.contains(preset) else { return }
+        guard isActive, showsThisMac, let link, colorPresets.contains(preset) else { return }
         colorPreset = preset
         link.set(.colorPreset, value: preset.code)
         // Some presets (sRGB) lock brightness; read it back so the menu shows what the monitor did.
@@ -244,14 +252,14 @@ final class ScreenController: Identifiable {
     }
 
     func setContrast(_ value: Double) {
-        guard isActive, let link else { return }
+        guard isActive, showsThisMac, let link else { return }
         let value = min(max(value, 0), 100).rounded()
         contrast = value
         link.set(.contrast, value: Int(value))
     }
 
     func setVolume(_ value: Double) {
-        guard isActive, let link else { return }
+        guard isActive, showsThisMac, let link else { return }
         let value = min(max(value, 0), 100).rounded()
         volume = value
         link.set(.volume, value: Int(value))
@@ -259,7 +267,7 @@ final class ScreenController: Identifiable {
     }
 
     func setMuted(_ muted: Bool) {
-        guard isActive, let link else { return }
+        guard isActive, showsThisMac, let link else { return }
         isMuted = muted
         link.set(.mute, value: muted ? 1 : 2)
     }
@@ -269,6 +277,46 @@ final class ScreenController: Identifiable {
     func switchInput(to input: MonitorInput) async {
         guard isActive, let link, await link.write(.input, value: input.code) else { return }
         currentInput = input
+        inputCheckedAt = .now
+    }
+
+    /// Whether the input reading is recent enough to decide on, or there's nothing to read.
+    func isInputFresh(maxAge: TimeInterval) -> Bool {
+        inputs.isEmpty || InputOwnership.isFresh(checkedAt: inputCheckedAt, now: .now, maxAge: maxAge)
+    }
+
+    /// Re-reads which input the monitor shows, unless the last reading is younger than `maxAge`.
+    func checkInput(maxAge: TimeInterval) async {
+        guard !isInputFresh(maxAge: maxAge) else { return }
+        await readInput()
+    }
+
+    /// Makes the input the monitor shows now this Mac's own, for when the first reading was the
+    /// other computer's.
+    func claimCurrentInput() {
+        guard let currentInput else { return }
+        setHomeInput(currentInput)
+    }
+
+    private func readInput() async {
+        // Marked as checked even when there's nothing to read or the read fails, so callers waiting
+        // on a fresh reading move on.
+        defer { inputCheckedAt = .now }
+        guard isActive, let link, !inputs.isEmpty else { return }
+        let reading = await link.read(.input)
+        guard isActive, let reading else { return }
+        let input = inputs.first { $0.code == reading.current } ?? MonitorInput(code: reading.current)
+        currentInput = input
+        if homeInput == nil, InputOwnership.learnedHome(
+            saved: nil, reading: input.code,
+            secondsSinceInput: SystemStatus.secondsSinceLastInput() ?? .infinity) != nil {
+            setHomeInput(input)
+        }
+    }
+
+    private func setHomeInput(_ input: MonitorInput) {
+        homeInput = input
+        UserDefaults.standard.set(input.code, forKey: homeInputKey)
     }
 
     // MARK: Lifecycle

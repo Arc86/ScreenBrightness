@@ -103,6 +103,7 @@ targets:
       - ScreenBrightness/ResolutionCountdown.swift
       - ScreenBrightness/ScreenRoster.swift
       - ScreenBrightness/ScreenSelection.swift
+      - ScreenBrightness/InputOwnership.swift
       - ScreenBrightness/MonitorCapabilities.swift
       - ScreenBrightness/Preset.swift
       - ScreenBrightness/Hotkeys.swift

@@ -40,6 +40,9 @@ final class ScreenController: Identifiable {
     /// Set when the screen reported a different brightness than the one just sent.
     private(set) var changeIgnored = false
     private(set) var isHDRActive = false
+    /// The "Larger Text" to "More Space" resolutions on offer, and the one in use.
+    private(set) var resolutionSteps: [DisplayModeInfo] = []
+    private(set) var currentModeID: Int32?
 
     /// Runs after a colour preset change has been read back, so shared state (the schedule,
     /// display audio) can catch up with what the monitor did.
@@ -82,6 +85,7 @@ final class ScreenController: Identifiable {
         if let code = UserDefaults.standard.object(forKey: homeInputKey) as? Int {
             homeInput = MonitorInput(code: code)
         }
+        reloadResolutionSteps()
     }
 
     /// Moves a level saved by older, single-monitor versions to the first external screen.
@@ -102,6 +106,7 @@ final class ScreenController: Identifiable {
     func refresh() async {
         guard isActive else { return }
         isHDRActive = info.isHDRActive
+        reloadResolutionSteps()
 
         let generation = changeGeneration
         guard let hardware = await backend.readBrightness() else {
@@ -317,6 +322,28 @@ final class ScreenController: Identifiable {
     private func setHomeInput(_ input: MonitorInput) {
         homeInput = input
         UserDefaults.standard.set(input.code, forKey: homeInputKey)
+    }
+
+    // MARK: Resolution
+
+    /// Re-reads the display's modes, after a reconfiguration or when the menu opens (System Settings may
+    /// have changed the resolution). Only assigns what changed, so an open menu doesn't redraw for nothing.
+    func reloadResolutionSteps() {
+        let id = info.displayID
+        guard let current = DisplayModes.current(for: id), let native = DisplayModes.native(for: id) else {
+            if !resolutionSteps.isEmpty { resolutionSteps = [] }
+            if currentModeID != nil { currentModeID = nil }
+            return
+        }
+        let steps = DisplayModeSelection.steps(from: DisplayModes.all(for: id), current: current,
+                                               nativeWidth: native.width, nativeHeight: native.height)
+        if steps != resolutionSteps { resolutionSteps = steps }
+        if currentModeID != current.id { currentModeID = current.id }
+    }
+
+    /// Marks a mode as in use right after switching to it, before macOS reports the reconfiguration.
+    func noteModeApplied(_ modeID: Int32) {
+        currentModeID = modeID
     }
 
     // MARK: Lifecycle

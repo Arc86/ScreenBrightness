@@ -150,7 +150,7 @@ private struct ScreenBlock<Shared: View>: View {
                                  minimum: controller.minimumLevel,
                                  onChange: { controller.setLevel($0, on: screen) })
                     .disabled(screen.status != .ready || !screen.showsThisMac)
-                ResolutionRow(displayID: screen.info.displayID, confirmation: controller.resolutionConfirmation)
+                ResolutionRow(screen: screen, confirmation: controller.resolutionConfirmation)
                 if !isCollapsible {
                     shared
                 }
@@ -171,63 +171,47 @@ private struct ScreenBlock<Shared: View>: View {
 /// "Larger Text" to "More Space": one small round button per resolution step. Hidden when the screen
 /// offers fewer than two steps.
 private struct ResolutionRow: View {
-    let displayID: CGDirectDisplayID
+    let screen: ScreenController
     let confirmation: ResolutionConfirmation
 
-    @State private var steps: [DisplayModeInfo] = []
-    @State private var currentID: Int32?
-
     var body: some View {
-        Group {
-            if steps.count >= 2 {
-                HStack(spacing: 8) {
-                    Text("Larger Text")
-                    Spacer(minLength: 0)
-                    ForEach(steps, id: \.id) { step in
-                        Button { choose(step) } label: {
-                            Circle()
-                                .fill(step.id == currentID ? Color.primary : Color.clear)
-                                .overlay(Circle().strokeBorder(Color.primary.opacity(0.5), lineWidth: 1))
-                                .frame(width: 10, height: 10)
-                                .padding(3)
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .help("Looks like \(step.width) × \(step.height)")
+        // The steps live on the screen and are loaded there, not in `onAppear`: this view is empty until
+        // they exist, and an empty view never appears.
+        let steps = screen.resolutionSteps
+        if steps.count >= 2 {
+            HStack(spacing: 8) {
+                Text("Larger Text")
+                Spacer(minLength: 0)
+                ForEach(steps, id: \.id) { step in
+                    Button { choose(step) } label: {
+                        Circle()
+                            .fill(step.id == screen.currentModeID ? Color.primary : Color.clear)
+                            .overlay(Circle().strokeBorder(Color.primary.opacity(0.5), lineWidth: 1))
+                            .frame(width: 10, height: 10)
+                            .padding(3)
+                            .contentShape(Circle())
                     }
-                    Spacer(minLength: 0)
-                    Text("More Space")
+                    .buttonStyle(.plain)
+                    .help("Looks like \(step.width) × \(step.height)")
                 }
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                Text("More Space")
             }
+            .font(.system(size: 11))
+            .foregroundStyle(.secondary)
         }
-        .onAppear(perform: reload)
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
-            reload()
-        }
-    }
-
-    private func reload() {
-        guard let current = DisplayModes.current(for: displayID),
-              let native = DisplayModes.native(for: displayID) else {
-            steps = []
-            return
-        }
-        currentID = current.id
-        steps = DisplayModeSelection.steps(from: DisplayModes.all(for: displayID), current: current,
-                                           nativeWidth: native.width, nativeHeight: native.height)
     }
 
     private func choose(_ step: DisplayModeInfo) {
+        let displayID = screen.info.displayID
         // Refused while a failed revert is retrying, so the rejected mode is never committed.
-        guard step.id != currentID, !confirmation.isReverting else { return }
+        guard step.id != screen.currentModeID, !confirmation.isReverting else { return }
         // Accept any open prompt (this or another display) first, so `previous` is the mode just kept.
         confirmation.acceptPending()
         guard let previous = DisplayModes.current(for: displayID) else { return }
         // App-only until the user presses Keep, so quitting or crashing during the prompt restores the old mode.
         guard DisplayModes.apply(step.id, to: displayID, permanently: false) else { return }
-        currentID = step.id
+        screen.noteModeApplied(step.id)
         confirmation.ask(on: displayID, keep: step.id, revertTo: previous.id)
     }
 }

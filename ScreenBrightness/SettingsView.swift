@@ -181,7 +181,7 @@ private struct PresetSettings: View {
                 List {
                     ForEach($controller.presets) { $preset in
                         PresetEditorRow(preset: $preset, minimum: Int(controller.minimumLevel),
-                                        colorPresets: controller.colorPresets) {
+                                        colorPresets: controller.presetColorChoices) {
                             controller.presets.removeAll { $0.id == preset.id }
                         }
                     }
@@ -189,7 +189,7 @@ private struct PresetSettings: View {
                 }
             } footer: {
                 HStack {
-                    Text(controller.colorPresets.isEmpty
+                    Text(controller.presetColorChoices.isEmpty
                          ? "Click a name to rename it. Drag to reorder."
                          : "Click a name to rename it. Drag to reorder. A preset can also switch the monitor's color temperature.")
                         .foregroundStyle(.secondary)

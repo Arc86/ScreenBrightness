@@ -6,9 +6,7 @@ import ServiceManagement
 @MainActor
 @Observable
 final class BrightnessController {
-    enum Status: Equatable {
-        case connecting, ready, unavailable
-    }
+    typealias Status = ScreenController.Status
 
     static let shared = BrightnessController()
 
@@ -17,25 +15,39 @@ final class BrightnessController {
     private static let log = Logger(subsystem: "com.jespermol.ScreenBrightness", category: "idle")
     private static let scheduleLog = Logger(subsystem: "com.jespermol.ScreenBrightness", category: "schedule")
 
-    // MARK: Monitor state
+    // MARK: Screens
 
-    private(set) var status: Status = .connecting
-    private(set) var display: ExternalDisplay?
+    /// One controller per online screen, left to right.
+    private(set) var screens: [ScreenController] = []
+    /// The screen with the menu bar, else the first one. Shortcuts, Siri and Control Center act on it.
+    var mainScreen: ScreenController? {
+        screens.first { $0.id == CGMainDisplayID() } ?? screens.first
+    }
+    /// The screen the mouse pointer is on, which the brightness keys, shortcuts and scrolling act on.
+    var screenUnderMouse: ScreenController? {
+        let nsScreens = NSScreen.screens
+        guard let index = ScreenSelection.index(containing: NSEvent.mouseLocation, in: nsScreens.map(\.frame)),
+              let number = nsScreens[index].deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+        else { return nil }
+        return screens.first { $0.id == number.uint32Value }
+    }
+    /// The screens presets, the schedule and idle dimming act on: every ready screen, minus the built-in
+    /// one unless macOS's auto-brightness for it is known to be off.
+    var sharedScreens: [ScreenController] {
+        // A monitor showing another computer is left alone (see `InputOwnership`).
+        let candidates = screens.map { (isBuiltIn: $0.info.isBuiltIn, isReady: $0.status == .ready && $0.showsThisMac) }
+        return ScreenSelection.shared(candidates, autoBrightness: BuiltInBrightness.isAutoBrightnessEnabled)
+            .map { screens[$0] }
+    }
+
+    // Forwards to the main screen, for the menu bar icon and the intents.
+    var status: Status { mainScreen?.status ?? .unavailable }
+    var display: ScreenInfo? { mainScreen?.info }
     /// See `BrightnessLevel`: 0…100 is hardware brightness, below 0 is extra (software) dimming.
-    private(set) var level: Double = 50
-    private(set) var capabilities: MonitorCapabilities?
-    private(set) var currentInput: MonitorInput?
-    /// 0…100, or nil when the monitor doesn't report it.
-    private(set) var contrast: Double?
-    /// The monitor's colour temperature preset, when it lists them.
-    private(set) var colorPreset: ColorPreset?
-    private(set) var volume: Double?
-    private(set) var isMuted = false
+    var level: Double { mainScreen?.level ?? 50 }
+
     /// Sound is playing through the monitor, so its volume is ours to control.
     private(set) var isMonitorAudioActive = false
-    /// Set when the monitor reported a different brightness than the one just sent.
-    private(set) var changeIgnored = false
-    private(set) var isHDRActive = false
     /// True while dimmed for inactivity; the next input restores the previous level.
     private(set) var isIdleDimmed = false
     /// Apps currently keeping the display awake, which pauses idle dimming.
@@ -50,8 +62,11 @@ final class BrightnessController {
         didSet { UserDefaults.standard.set(schedulePausedUntil, forKey: "schedulePausedUntil") }
     }
 
-    var inputs: [MonitorInput] { capabilities?.inputs ?? [] }
-    var colorPresets: [ColorPreset] { capabilities?.colorPresets ?? [] }
+    /// Every colour preset any screen lists, for choosing what a brightness preset switches to.
+    var presetColorChoices: [ColorPreset] {
+        var seen = Set<Int>()
+        return screens.flatMap(\.colorPresets).filter { seen.insert($0.code).inserted }
+    }
     var minimumLevel: Double { allowsExtraDimming ? BrightnessLevel.extraDimFloor : 0 }
 
     // MARK: Settings
@@ -83,18 +98,25 @@ final class BrightnessController {
         didSet { StoredSettings.set(lockDelay, for: "lockDelay") }
     }
     var smoothTransitions = StoredSettings.bool("smoothTransitions", default: true) {
-        didSet { StoredSettings.set(smoothTransitions, for: "smoothTransitions") }
+        didSet {
+            StoredSettings.set(smoothTransitions, for: "smoothTransitions")
+            pushScreenSettings()
+        }
     }
     var allowsExtraDimming = StoredSettings.bool("allowsExtraDimming", default: true) {
         didSet {
             StoredSettings.set(allowsExtraDimming, for: "allowsExtraDimming")
-            if !allowsExtraDimming && targetLevel < 0 { setLevel(0) }
+            pushScreenSettings()
+            guard !allowsExtraDimming else { return }
+            for screen in screens where screen.targetLevel < 0 {
+                screen.changeLevel(to: 0, duration: 0)
+            }
         }
     }
     var dimmingMethod = SoftwareDimmer.Method(rawValue: StoredSettings.string("dimmingMethod") ?? "") ?? .gamma {
         didSet {
             StoredSettings.set(dimmingMethod.rawValue, for: "dimmingMethod")
-            applyDimming()
+            pushScreenSettings()
         }
     }
     var dimsWhenIdle = StoredSettings.bool("dimsWhenIdle", default: true) {
@@ -116,24 +138,27 @@ final class BrightnessController {
     let inputTap = SystemInputTap()
     let sunLocation = SunLocation()
 
-    @ObservationIgnored private let link = DDCLink()
     @ObservationIgnored private let hud = LevelHUD()
-    @ObservationIgnored private let dimmer = SoftwareDimmer()
+    /// One "Keep this resolution?" prompt at a time, shared by every screen.
+    @ObservationIgnored let resolutionConfirmation = ResolutionConfirmation()
     @ObservationIgnored private let hotkeys = HotkeyCenter()
-    /// Where the level is heading, which runs ahead of `level` during a fade.
-    @ObservationIgnored private var targetLevel: Double = 50
-    @ObservationIgnored private var lastHardwareValue: Int?
-    /// Bumped on every local change so a slow read never overwrites a fresher user value.
-    @ObservationIgnored private var changeGeneration = 0
-    @ObservationIgnored private var hasRestoredExtraDimming = false
-    @ObservationIgnored private var fadeTask: Task<Void, Never>?
-    @ObservationIgnored private var verifyTask: Task<Void, Never>?
-    @ObservationIgnored private var idleRestoreLevel: Double?
+    /// Where the main screen's level is heading, which runs ahead of `level` during a fade.
+    private var targetLevel: Double { mainScreen?.targetLevel ?? 50 }
+    private var screenSettings: ScreenSettings {
+        ScreenSettings(minimumLevel: minimumLevel, smoothTransitions: smoothTransitions, dimmingMethod: dimmingMethod)
+    }
+    /// The level each screen had when idle dimming took it down.
+    @ObservationIgnored private var idleRestoreLevels: [CGDirectDisplayID: Double] = [:]
     @ObservationIgnored private var idleTimer: Timer?
     @ObservationIgnored private var scheduleTimer: Timer?
-    /// The entry the schedule last faded into, and the level that fade started from.
+    /// The latest level asked for on a screen whose input is being re-read; applied once the reading is in.
+    @ObservationIgnored private var pendingLevels: [CGDirectDisplayID: (value: Double, animated: Bool, showHUD: Bool)] = [:]
+    /// How old an input reading may be before a change re-reads it. The other computer's user can
+    /// switch the monitor over at any moment.
+    private static let inputMaxAge: TimeInterval = 3
+    /// The entry the schedule last faded into, and the level each screen's fade started from.
     @ObservationIgnored private var activeScheduleEntryID: UUID?
-    @ObservationIgnored private var scheduleFadeStart: Double = 50
+    @ObservationIgnored private var scheduleFadeStart: [CGDirectDisplayID: Double] = [:]
     @ObservationIgnored private var lockTask: Task<Void, Never>?
     /// A control's command that launched the app, run once the monitor answers.
     @ObservationIgnored private var launchCommand = UserDefaults.standard.string(forKey: "command").flatMap(SharedStore.Command.init)
@@ -145,7 +170,7 @@ final class BrightnessController {
         // Copies presets saved by older versions into the shared store, where the controls extension reads them.
         Preset.save(presets)
         inputTap.onBrightnessKey = { [weak self] direction, fine in
-            self?.step(direction: direction, fine: fine)
+            self?.step(direction: direction, fine: fine) ?? false
         }
         inputTap.onVolumeKey = { [weak self] key, fine in
             self?.handleVolumeKey(key, fine: fine) ?? false
@@ -155,16 +180,21 @@ final class BrightnessController {
         }
         inputTap.start()
         hotkeys.onPress = { [weak self] direction in
-            self?.step(direction: direction, fine: false)
+            // A shortcut can't pass through, so with no controllable screen under the mouse it does nothing.
+            _ = self?.step(direction: direction, fine: false)
         }
         registerHotkeys()
+        updateScreens()
 
         let center = NotificationCenter.default
         center.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.reconnect() }
         }
         center.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.dimmer.reset() }
+            MainActor.assumeIsolated {
+                self?.screens.forEach { $0.tearDown() }
+                SoftwareDimmer.restoreAll()
+            }
         }
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.reconnect() }
@@ -188,7 +218,7 @@ final class BrightnessController {
         sunLocation.onChange = { [weak self] in self?.updateSchedule() }
         if schedule.isEnabled && schedule.usesSun { sunLocation.updateIfNeeded() }
         scheduleTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.updateSchedule() }
+            MainActor.assumeIsolated { self?.scheduleTick() }
         }
         scheduleIdleCheck(after: 5)
         Task { await refresh() }
@@ -199,32 +229,15 @@ final class BrightnessController {
 
     // MARK: Reading
 
-    /// Re-reads the monitor so the UI matches changes made with the monitor's own buttons.
+    /// Re-reads every screen so the UI matches changes made with the monitors' own buttons.
     func refresh() async {
-        display = ExternalDisplay.current()
-        isHDRActive = display?.isHDRActive ?? false
         isMonitorAudioActive = SystemStatus.isOutputtingToDisplayAudio()
-
-        let generation = changeGeneration
-        guard let reading = await link.read(.brightness) else {
-            status = .unavailable
-            return
+        await withTaskGroup(of: Void.self) { group in
+            for screen in screens {
+                group.addTask { await screen.refresh() }
+            }
         }
-        status = .ready
-        let hardware = (Double(reading.current) / Double(reading.maximum) * 100).rounded()
-        // At hardware 0 the extra-dim level is ours to keep; anything else means the monitor changed.
-        if generation == changeGeneration, !(hardware == 0 && level < 0) {
-            level = hardware
-            targetLevel = hardware
-            lastHardwareValue = Int(hardware)
-            restoreExtraDimmingIfNeeded(hardware: hardware)
-            applyDimming()
-        }
-
-        if capabilities == nil {
-            capabilities = await loadCapabilities()
-        }
-        await refreshMonitorControls()
+        guard screens.contains(where: { $0.status == .ready }) else { return }
 
         updateSchedule()
         if let command = launchCommand {
@@ -233,72 +246,65 @@ final class BrightnessController {
         }
     }
 
-    /// After a restart the monitor still sits at 0, but the software dimming on top of it is gone.
-    private func restoreExtraDimmingIfNeeded(hardware: Double) {
-        guard !hasRestoredExtraDimming else { return }
-        hasRestoredExtraDimming = true
-        let saved = UserDefaults.standard.double(forKey: "extraDimLevel")
-        guard hardware == 0, saved < 0, allowsExtraDimming else { return }
-        level = max(saved, minimumLevel)
-        targetLevel = level
-    }
-
-    private func refreshMonitorControls() async {
-        guard let capabilities else { return }
-        if !capabilities.inputs.isEmpty, let input = await link.read(.input) {
-            currentInput = capabilities.inputs.first { $0.code == input.current } ?? MonitorInput(code: input.current)
-        }
-        if capabilities.supports(.contrast), let reading = await link.read(.contrast) {
-            contrast = percent(reading)
-        }
-        if !colorPresets.isEmpty, let reading = await link.read(.colorPreset) {
-            let code = ColorPreset.fromReading(reading.current, monitor: display?.storageKey)
-            colorPreset = colorPresets.first { $0.code == code }
-        }
-        if capabilities.supports(.volume), let reading = await link.read(.volume) {
-            volume = percent(reading)
-        }
-        if capabilities.supports(.mute), let reading = await link.read(.mute) {
-            isMuted = reading.current == 1
-        }
-    }
-
-    /// Cached per monitor model, since the capabilities string takes about a second to read.
-    private func loadCapabilities() async -> MonitorCapabilities? {
-        guard let display else { return nil }
-        let key = "capabilities.\(display.storageKey)"
-        if let cached = UserDefaults.standard.string(forKey: key) {
-            return MonitorCapabilities(parsing: cached)
-        }
-        guard let string = await link.readCapabilities() else { return nil }
-        UserDefaults.standard.set(string, forKey: key)
-        return MonitorCapabilities(parsing: string)
-    }
-
-    private func percent(_ reading: (current: Int, maximum: Int)) -> Double {
-        (Double(reading.current) / Double(reading.maximum) * 100).rounded()
-    }
-
     // MARK: Brightness
 
-    /// A deliberate change by the user, from the menu, keys, presets or Shortcuts.
+    /// A deliberate change by the user on the main screen, from Shortcuts and Siri (and the menu,
+    /// until it shows every screen).
     func setLevel(_ value: Double, animated: Bool = false, showHUD: Bool = false) {
-        // Any deliberate change ends an idle dim; there is nothing left to restore.
-        endIdleDim(restoring: false)
-        pauseSchedule()
-        changeLevel(to: value, duration: animated ? 0.3 : 0, showHUD: showHUD)
+        guard let mainScreen else { return }
+        setLevel(value, on: mainScreen, animated: animated, showHUD: showHUD)
     }
 
+    /// A deliberate change by the user on one screen, from the menu, keys, shortcuts or scrolling.
+    func setLevel(_ value: Double, on screen: ScreenController, animated: Bool = false, showHUD: Bool = false) {
+        guard screen.isInputFresh(maxAge: Self.inputMaxAge) else {
+            // Re-read the input first. Changes that arrive meanwhile (a slider drag) keep only the latest.
+            let isWaiting = pendingLevels[screen.id] != nil
+            pendingLevels[screen.id] = (value, animated, showHUD)
+            guard !isWaiting else { return }
+            Task {
+                await screen.checkInput(maxAge: Self.inputMaxAge)
+                guard let pending = self.pendingLevels.removeValue(forKey: screen.id) else { return }
+                self.setLevel(pending.value, on: screen, animated: pending.animated, showHUD: pending.showHUD)
+            }
+            return
+        }
+        guard screen.showsThisMac else {
+            if showHUD { showOtherInputHUD(for: screen) }
+            return
+        }
+        // Any deliberate change ends an idle dim: the other screens come back, this one takes the new level.
+        endIdleDim(except: [screen.id])
+        // A manual change on any screen pauses the schedule, so it doesn't overwrite the change.
+        pauseSchedule()
+        screen.changeLevel(to: value, duration: animated ? 0.3 : 0)
+        if showHUD { showLevelHUD(for: screen) }
+    }
+
+    /// Fades every shared screen to the preset's level, and sets its colour on the monitors that list it.
     func apply(preset: Preset) {
-        setLevel(Double(preset.level), animated: true)
-        applyColor(of: preset)
+        Task {
+            await checkInputs(maxAge: Self.inputMaxAge)
+            applyNow(preset)
+        }
+    }
+
+    private func applyNow(_ preset: Preset) {
+        let shared = sharedScreens
+        guard !shared.isEmpty else { return }
+        endIdleDim(except: Set(shared.map(\.id)))
+        pauseSchedule()
+        for screen in shared {
+            screen.changeLevel(to: Double(preset.level), duration: 0.3)
+            applyColor(of: preset, to: screen)
+        }
     }
 
     /// Runs a command sent by a Control Center control.
     func perform(_ command: SharedStore.Command) {
         switch command {
         case .step(let direction):
-            step(direction: direction, fine: false)
+            if let mainScreen { step(mainScreen, direction: direction, fine: false) }
         case .applyPreset(let id):
             if let preset = presets.first(where: { $0.id == id }) { apply(preset: preset) }
         case .turnOffMonitor:
@@ -306,84 +312,56 @@ final class BrightnessController {
         }
     }
 
-    func step(direction: BrightnessDirection, fine: Bool) {
-        let step = fine ? BrightnessLevel.keyStep / 4 : BrightnessLevel.keyStep
-        setLevel(BrightnessLevel.stepped(from: targetLevel, direction: direction, step: step), showHUD: true)
+    /// A brightness key or shortcut, for the screen under the mouse. Returns false when the app can't
+    /// control that screen, so a key can go on to macOS.
+    @discardableResult
+    func step(direction: BrightnessDirection, fine: Bool) -> Bool {
+        guard let screen = screenUnderMouse, screen.status == .ready else { return false }
+        step(screen, direction: direction, fine: fine)
+        return true
     }
 
+    private func step(_ screen: ScreenController, direction: BrightnessDirection, fine: Bool) {
+        let step = fine ? BrightnessLevel.keyStep / 4 : BrightnessLevel.keyStep
+        setLevel(BrightnessLevel.stepped(from: screen.targetLevel, direction: direction, step: step), on: screen, showHUD: true)
+    }
+
+    /// Scrolling on the menu bar icon, which sits on the screen the mouse is on.
     private func scroll(deltaY: Double, isPrecise: Bool) {
+        guard let screen = screenUnderMouse, screen.status == .ready else { return }
         // Trackpads and free-spinning wheels send many small precise deltas; notched wheels send one per click.
         let change = isPrecise ? deltaY * 0.25 : (deltaY > 0 ? 1 : -1) * BrightnessLevel.keyStep / 2
-        setLevel(targetLevel + change, showHUD: true)
+        setLevel(screen.targetLevel + change, on: screen, showHUD: true)
     }
 
-    private func changeLevel(to value: Double, duration: Double, showHUD: Bool = false) {
-        let target = min(max(value, minimumLevel), 100)
-        targetLevel = target
-        fadeTask?.cancel()
-        fadeTask = nil
+    /// A key or scroll on a monitor that's showing another computer: say so instead of changing it.
+    private func showOtherInputHUD(for screen: ScreenController) {
+        let input = screen.currentInput?.name ?? "another input"
+        hud.show(LevelHUD.Content(
+            systemImage: "cable.connector.horizontal",
+            title: "\(screen.info.name) is on \(input)",
+            fraction: 0,
+            value: 0,
+            valueText: "–"), on: screen.info.screen)
+    }
 
-        if duration > 0 && smoothTransitions && abs(target - level) > 1 {
-            let start = level
-            let frames = max(Int(duration / 0.035), 2)
-            fadeTask = Task { [weak self] in
-                for frame in 1...frames {
-                    try? await Task.sleep(for: .milliseconds(35))
-                    guard !Task.isCancelled, let self else { return }
-                    let progress = Double(frame) / Double(frames)
-                    let eased = 1 - pow(1 - progress, 3)
-                    self.applyLevel(start + (target - start) * eased)
-                }
+    /// Re-reads which input each monitor shows (all of them, or `targets`), unless read within `maxAge`.
+    private func checkInputs(of targets: [ScreenController]? = nil, maxAge: TimeInterval) async {
+        await withTaskGroup(of: Void.self) { group in
+            for screen in targets ?? screens {
+                group.addTask { await screen.checkInput(maxAge: maxAge) }
             }
-        } else {
-            applyLevel(target)
-        }
-
-        if showHUD {
-            hud.show(LevelHUD.Content(
-                systemImage: BrightnessSymbol.name(for: target),
-                title: target < 0 ? "Extra dimming" : display?.name ?? "External Display",
-                fraction: (target - minimumLevel) / (100 - minimumLevel),
-                value: target,
-                isAccented: target < 0), on: display?.screen)
         }
     }
 
-    private func applyLevel(_ value: Double) {
-        changeGeneration += 1
-        level = value
-
-        let hardware = BrightnessLevel.hardwareValue(for: value)
-        if hardware != lastHardwareValue {
-            lastHardwareValue = hardware
-            link.set(.brightness, value: hardware)
-            scheduleVerification(expecting: hardware)
-        }
-        applyDimming()
-
-        if value < 0 {
-            UserDefaults.standard.set(value, forKey: "extraDimLevel")
-        } else {
-            UserDefaults.standard.removeObject(forKey: "extraDimLevel")
-        }
-    }
-
-    /// HDR ignores gamma tables, so the overlay takes over while HDR is on.
-    private func applyDimming() {
-        let method: SoftwareDimmer.Method = isHDRActive ? .overlay : dimmingMethod
-        dimmer.apply(BrightnessLevel.dimFactor(for: level), to: display?.displayID, method: method)
-    }
-
-    /// Reads the brightness back shortly after a change to catch monitors that lock it (HDR, Eco modes).
-    private func scheduleVerification(expecting expected: Int) {
-        verifyTask?.cancel()
-        verifyTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(1))
-            guard !Task.isCancelled, let self, let reading = await self.link.read(.brightness),
-                  !Task.isCancelled else { return }
-            self.changeIgnored = abs(Int(self.percent(reading)) - expected) > 2
-            self.isHDRActive = self.display?.isHDRActive ?? false
-        }
+    private func showLevelHUD(for screen: ScreenController) {
+        let target = screen.targetLevel
+        hud.show(LevelHUD.Content(
+            systemImage: BrightnessSymbol.name(for: target),
+            title: target < 0 ? "Extra dimming" : screen.info.name,
+            fraction: (target - minimumLevel) / (100 - minimumLevel),
+            value: target,
+            isAccented: target < 0), on: screen.info.screen)
     }
 
     // MARK: Idle dimming
@@ -391,11 +369,13 @@ final class BrightnessController {
     private func scheduleIdleCheck(after interval: TimeInterval) {
         idleTimer?.invalidate()
         idleTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: false) { [weak self] _ in
-            MainActor.assumeIsolated { self?.checkIdle() }
+            MainActor.assumeIsolated {
+                Task { await self?.checkIdle() }
+            }
         }
     }
 
-    private func checkIdle() {
+    private func checkIdle() async {
         var idleSeconds = SystemStatus.secondsSinceLastInput() ?? 0
         var threshold = Double(idleMinutes * 60)
         #if DEBUG
@@ -408,8 +388,8 @@ final class BrightnessController {
 
         if isIdleDimmed {
             if idleSeconds < 1 {
-                Self.log.info("Input after idle, restoring \(self.idleRestoreLevel ?? -1)")
-                endIdleDim(restoring: true)
+                Self.log.info("Input after idle, restoring \(self.idleRestoreLevels.count) screens")
+                endIdleDim()
                 scheduleIdleCheck(after: 5)
             } else {
                 // Poll quickly while dimmed so the screen comes back as soon as the user does.
@@ -418,31 +398,56 @@ final class BrightnessController {
             return
         }
 
-        if dimsWhenIdle, status == .ready, idleSeconds >= threshold {
-            idleDimBlockers = SystemStatus.appsPreventingDisplaySleep()
-            if idleDimBlockers.isEmpty && targetLevel > 0 {
-                Self.log.info("Idle for \(Int(idleSeconds)) s, dimming from \(self.targetLevel)")
-                idleRestoreLevel = targetLevel
-                isIdleDimmed = true
-                changeLevel(to: 0, duration: 2)
-                scheduleIdleCheck(after: 0.25)
-                return
+        if dimsWhenIdle, idleSeconds >= threshold {
+            // While this Mac sits idle, someone may be working on another computer on the same monitor.
+            await checkInputs(maxAge: 0)
+            let shared = sharedScreens
+            if !shared.isEmpty {
+                idleDimBlockers = SystemStatus.appsPreventingDisplaySleep()
+                let dimmable = shared.filter { $0.targetLevel > 0 }
+                if idleDimBlockers.isEmpty && !dimmable.isEmpty {
+                    Self.log.info("Idle for \(Int(idleSeconds)) s, dimming \(dimmable.count) screens")
+                    idleRestoreLevels = Dictionary(dimmable.map { ($0.id, $0.targetLevel) }, uniquingKeysWith: { first, _ in first })
+                    isIdleDimmed = true
+                    for screen in dimmable { screen.changeLevel(to: 0, duration: 2) }
+                    scheduleIdleCheck(after: 0.25)
+                    return
+                }
             }
         }
         // Check again around when the threshold could next be crossed.
         scheduleIdleCheck(after: min(max(threshold - idleSeconds, 5), 30))
     }
 
-    private func endIdleDim(restoring: Bool) {
+    /// Brings each idle-dimmed screen back to its own level, except the `excluded` ones the user has
+    /// just set. A screen that went away while dimmed is forgotten, never restored onto another one.
+    private func endIdleDim(except excluded: Set<CGDirectDisplayID> = []) {
         guard isIdleDimmed else { return }
         isIdleDimmed = false
-        if restoring, let restoreLevel = idleRestoreLevel {
-            changeLevel(to: restoreLevel, duration: 0.3)
+        let restores = ScreenSelection.idleRestores(saved: idleRestoreLevels, online: screens.map(\.id), except: excluded)
+        idleRestoreLevels = [:]
+        let targets = restores.compactMap { restore in
+            screens.first { $0.id == restore.id }.map { (screen: $0, level: restore.level) }
         }
-        idleRestoreLevel = nil
+        guard !targets.isEmpty else { return }
+        // Input on this Mac doesn't mean the monitor shows it: with a shared keyboard the monitor may
+        // be on the other computer, which this Mac must leave alone.
+        Task {
+            await checkInputs(of: targets.map(\.screen), maxAge: 0)
+            for target in targets { target.screen.changeLevel(to: target.level, duration: 0.3) }
+        }
     }
 
     // MARK: Schedule
+
+    /// The 30-second timer: re-reads the monitors' inputs before the schedule writes to them.
+    private func scheduleTick() {
+        guard schedule.isEnabled else { return updateSchedule() }
+        Task {
+            await checkInputs(maxAge: 25)
+            updateSchedule()
+        }
+    }
 
     /// Moves brightness towards where the schedule says it should be. Runs every 30 seconds,
     /// so a long transition creeps along a step at a time.
@@ -457,31 +462,38 @@ final class BrightnessController {
             guard Date.now >= pausedUntil else { return }
             schedulePausedUntil = nil
         }
-        guard status == .ready else { return }
+        let shared = sharedScreens
+        guard !shared.isEmpty else { return }
 
         if state.current.id != activeScheduleEntryID {
             let isFirstUpdate = activeScheduleEntryID == nil
             activeScheduleEntryID = state.current.id
             // Joining mid-transition (at launch, or when the schedule was just turned on) picks up the fade
-            // where it would have been; a new entry fades from wherever brightness is now.
-            if isFirstUpdate, let previous = state.previous,
-               let previousLevel = presets.first(where: { $0.id == previous.presetID })?.level {
-                scheduleFadeStart = Double(previousLevel)
-            } else {
-                scheduleFadeStart = idleRestoreLevel ?? targetLevel
+            // where it would have been; a new entry fades each screen from wherever it is now.
+            let previousLevel = isFirstUpdate
+                ? state.previous.flatMap { previous in presets.first { $0.id == previous.presetID }?.level }
+                : nil
+            scheduleFadeStart = [:]
+            for screen in shared {
+                scheduleFadeStart[screen.id] = previousLevel.map(Double.init) ?? idleRestoreLevels[screen.id] ?? screen.targetLevel
             }
             if let preset = presets.first(where: { $0.id == state.current.presetID }) {
-                Self.scheduleLog.info("Fading into \(preset.name, privacy: .public) from \(self.scheduleFadeStart)")
-                applyColor(of: preset)
+                Self.scheduleLog.info("Fading \(shared.count) screens into \(preset.name, privacy: .public)")
+                for screen in shared { applyColor(of: preset, to: screen) }
             }
         }
 
-        guard let level = state.level(from: scheduleFadeStart, presets: presets) else { return }
-        let clamped = min(max(level, minimumLevel), 100)
-        if isIdleDimmed {
-            idleRestoreLevel = clamped
-        } else if abs(clamped - targetLevel) >= 0.5 {
-            changeLevel(to: clamped, duration: 1)
+        for screen in shared {
+            // A screen that joins mid-entry (plugged in, or auto-brightness turned off) fades from where it is.
+            let start = scheduleFadeStart[screen.id] ?? idleRestoreLevels[screen.id] ?? screen.targetLevel
+            scheduleFadeStart[screen.id] = start
+            guard let level = state.level(from: start, presets: presets) else { continue }
+            let clamped = min(max(level, minimumLevel), 100)
+            if isIdleDimmed {
+                idleRestoreLevels[screen.id] = clamped
+            } else if abs(clamped - screen.targetLevel) >= 0.5 {
+                screen.changeLevel(to: clamped, duration: 1)
+            }
         }
     }
 
@@ -494,9 +506,11 @@ final class BrightnessController {
         guard let scheduleState else { return }
         schedulePausedUntil = nil
         activeScheduleEntryID = scheduleState.current.id
-        scheduleFadeStart = targetLevel
+        let shared = sharedScreens
+        scheduleFadeStart = [:]
+        for screen in shared { scheduleFadeStart[screen.id] = screen.targetLevel }
         if let preset = presets.first(where: { $0.id == scheduleState.current.presetID }) {
-            applyColor(of: preset)
+            for screen in shared { applyColor(of: preset, to: screen) }
         }
         updateSchedule()
     }
@@ -526,75 +540,58 @@ final class BrightnessController {
 
     // MARK: Colour, volume and contrast
 
-    func setColorPreset(_ preset: ColorPreset) {
-        guard colorPresets.contains(preset) else { return }
-        colorPreset = preset
-        link.set(.colorPreset, value: preset.code)
-        // Some presets (sRGB) lock brightness; read it back so the menu shows what the monitor did.
-        Task { [weak self] in
-            try? await Task.sleep(for: .seconds(1.5))
-            await self?.refresh()
-        }
+    private func applyColor(of preset: Preset, to screen: ScreenController) {
+        guard let code = preset.colorPreset, code != screen.colorPreset?.code,
+              let color = screen.colorPresets.first(where: { $0.code == code }) else { return }
+        screen.setColorPreset(color)
     }
 
-    private func applyColor(of preset: Preset) {
-        guard let code = preset.colorPreset, code != colorPreset?.code,
-              let color = colorPresets.first(where: { $0.code == code }) else { return }
-        setColorPreset(color)
+    /// After a colour preset change has been read back: some presets (sRGB) lock brightness, which the
+    /// schedule should see, and the change can affect the monitor's audio.
+    private func colorPresetSettled() {
+        isMonitorAudioActive = SystemStatus.isOutputtingToDisplayAudio()
+        updateSchedule()
     }
 
-    func setContrast(_ value: Double) {
-        let value = min(max(value, 0), 100).rounded()
-        contrast = value
-        link.set(.contrast, value: Int(value))
-    }
-
-    func setVolume(_ value: Double, showHUD: Bool = false) {
-        let value = min(max(value, 0), 100).rounded()
-        volume = value
-        link.set(.volume, value: Int(value))
-        if isMuted && value > 0 { setMuted(false) }
-        if showHUD { showVolumeHUD() }
-    }
-
-    func setMuted(_ muted: Bool, showHUD: Bool = false) {
-        isMuted = muted
-        link.set(.mute, value: muted ? 1 : 2)
-        if showHUD { showVolumeHUD() }
+    /// The monitor the volume keys drive: the first one with volume control.
+    var volumeScreen: ScreenController? {
+        screens.first { $0.capabilities?.supports(.volume) == true }
     }
 
     /// Volume keys go to the monitor only while sound plays through it; otherwise macOS handles them.
     private func handleVolumeKey(_ key: SystemInputTap.VolumeKey, fine: Bool) -> Bool {
-        guard controlsMonitorVolume, let capabilities, capabilities.supports(.volume),
+        guard controlsMonitorVolume, let screen = volumeScreen, screen.showsThisMac,
               SystemStatus.isOutputtingToDisplayAudio() else { return false }
         isMonitorAudioActive = true
         let step = fine ? BrightnessLevel.keyStep / 4 : BrightnessLevel.keyStep
-        let current = volume ?? 50
+        let current = screen.volume ?? 50
         switch key {
-        case .up: setVolume(((current + step) / step).rounded() * step, showHUD: true)
-        case .down: setVolume(((current - step) / step).rounded() * step, showHUD: true)
-        case .mute: setMuted(!isMuted, showHUD: true)
+        case .up: screen.setVolume(((current + step) / step).rounded() * step)
+        case .down: screen.setVolume(((current - step) / step).rounded() * step)
+        case .mute: screen.setMuted(!screen.isMuted)
         }
+        showVolumeHUD(for: screen)
         return true
     }
 
-    private func showVolumeHUD() {
-        let level = volume ?? 0
-        let symbol = isMuted || level == 0 ? "speaker.slash.fill"
+    private func showVolumeHUD(for screen: ScreenController) {
+        let level = screen.volume ?? 0
+        let symbol = screen.isMuted || level == 0 ? "speaker.slash.fill"
             : level < 34 ? "speaker.wave.1.fill" : level < 67 ? "speaker.wave.2.fill" : "speaker.wave.3.fill"
         hud.show(LevelHUD.Content(
             systemImage: symbol,
-            title: "\(display?.name ?? "Monitor") speakers",
-            fraction: isMuted ? 0 : level / 100,
+            title: "\(screen.info.name) speakers",
+            fraction: screen.isMuted ? 0 : level / 100,
             value: level,
-            valueText: isMuted ? "Muted" : nil), on: display?.screen)
+            valueText: screen.isMuted ? "Muted" : nil), on: screen.info.screen)
     }
 
     // MARK: Inputs
 
+    /// The main screen, or when that's the built-in one (which has no inputs), the first external monitor.
     func switchInput(to input: MonitorInput) async {
-        guard await link.write(.input, value: input.code) else { return }
-        currentInput = input
+        let mainExternal = mainScreen.flatMap { $0.info.isBuiltIn ? nil : $0 }
+        await (mainExternal ?? screens.first { !$0.info.isBuiltIn })?.switchInput(to: input)
     }
 
     // MARK: Settings
@@ -622,9 +619,35 @@ final class BrightnessController {
         hotkeyConflicts = hotkeys.conflicts
     }
 
+    private func pushScreenSettings() {
+        let settings = screenSettings
+        for screen in screens { screen.settings = settings }
+    }
+
+    /// Matches `screens` to the online displays: drops screens that went away, adds new ones,
+    /// and keeps the rest (with their state) in left-to-right order.
+    private func updateScreens() {
+        let online = ScreenInfo.online()
+        ScreenController.migrateExtraDimLevel(to: online)
+        let roster = ScreenRoster.reconcile(existing: screens.map(\.id), online: online.map(\.displayID))
+        for screen in screens where roster.remove.contains(screen.id) {
+            screen.tearDown()
+            // Its idle restore level and schedule fade go with it, never onto another screen.
+            idleRestoreLevels[screen.id] = nil
+            scheduleFadeStart[screen.id] = nil
+        }
+        let kept = screens.filter { roster.keep.contains($0.id) }
+        kept.forEach { $0.reconnect() }
+        let added = online.filter { roster.add.contains($0.displayID) }.map { info in
+            let screen = ScreenController(info: info, settings: screenSettings)
+            screen.onColorPresetSettled = { [weak self] in self?.colorPresetSettled() }
+            return screen
+        }
+        screens = (kept + added).sorted { CGDisplayBounds($0.id).minX < CGDisplayBounds($1.id).minX }
+    }
+
     private func reconnect() {
-        link.reset()
-        dimmer.reapply()
+        updateScreens()
         Task { await refresh() }
     }
 }

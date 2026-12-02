@@ -96,6 +96,14 @@ targets:
       - Tests
       - ScreenBrightness/DDCProtocol.swift
       - ScreenBrightness/BrightnessLevel.swift
+      - ScreenBrightness/ArrangementLayout.swift
+      - ScreenBrightness/ArrangementMapSpace.swift
+      - ScreenBrightness/DDCServiceMatcher.swift
+      - ScreenBrightness/DisplayModeSelection.swift
+      - ScreenBrightness/ResolutionCountdown.swift
+      - ScreenBrightness/ScreenRoster.swift
+      - ScreenBrightness/ScreenSelection.swift
+      - ScreenBrightness/InputOwnership.swift
       - ScreenBrightness/MonitorCapabilities.swift
       - ScreenBrightness/Preset.swift
       - ScreenBrightness/Hotkeys.swift

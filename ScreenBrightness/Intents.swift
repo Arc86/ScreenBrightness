@@ -3,7 +3,7 @@ import AppIntents
 struct SetBrightnessIntent: AppIntent {
     static let title: LocalizedStringResource = "Set Monitor Brightness"
     static let description = IntentDescription(
-        "Sets the external monitor's brightness. Values below 0 dim further in software when extra dimming is on.")
+        "Sets the main screen's brightness (the one with the menu bar). Values below 0 dim further in software when extra dimming is on.")
 
     @Parameter(title: "Brightness", default: 50, inclusiveRange: (-50, 100))
     var level: Int
@@ -21,7 +21,7 @@ struct SetBrightnessIntent: AppIntent {
 
 struct AdjustBrightnessIntent: AppIntent {
     static let title: LocalizedStringResource = "Adjust Monitor Brightness"
-    static let description = IntentDescription("Makes the external monitor brighter or dimmer by an amount.")
+    static let description = IntentDescription("Makes the main screen (the one with the menu bar) brighter or dimmer by an amount.")
 
     @Parameter(title: "Change", default: 10, inclusiveRange: (-150, 150))
     var amount: Int
@@ -41,7 +41,7 @@ struct AdjustBrightnessIntent: AppIntent {
 
 struct GetBrightnessIntent: AppIntent {
     static let title: LocalizedStringResource = "Get Monitor Brightness"
-    static let description = IntentDescription("Returns the external monitor's current brightness.")
+    static let description = IntentDescription("Returns the main screen's current brightness (the one with the menu bar).")
 
     @MainActor
     func perform() async throws -> some IntentResult & ReturnsValue<Int> & ProvidesDialog {

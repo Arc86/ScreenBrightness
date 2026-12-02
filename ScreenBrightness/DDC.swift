@@ -1,5 +1,9 @@
 import Foundation
 import IOKit
+import CoreGraphics
+import os
+
+private let logger = Logger(subsystem: "com.jespermol.ScreenBrightness", category: "ddc")
 
 // Private IOKit symbols used by every Apple Silicon DDC tool (MonitorControl, m1ddc, Lunar).
 @_silgen_name("IOAVServiceCreateWithService")
@@ -22,27 +26,79 @@ final class DDCService: @unchecked Sendable {
 
     private let service: CFTypeRef
 
-    /// Finds the first external display that exposes an AV service.
-    init?() {
+    /// Wraps the AV service behind one `DCPAVServiceProxy` registry entry.
+    init?(entry: io_service_t) {
+        guard let service = IOAVServiceCreateWithService(kCFAllocatorDefault, entry)?.takeRetainedValue() else { return nil }
+        self.service = service
+    }
+
+    /// Every external AV service, paired with the identity of the framebuffer that precedes it
+    /// in the registry (the framebuffer carries the EDID-derived `ProductAttributes`).
+    static func discover() -> [(identity: DisplayIdentity, service: DDCService)] {
         var iterator = io_iterator_t()
-        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("DCPAVServiceProxy"), &iterator) == KERN_SUCCESS else {
-            return nil
+        guard IORegistryCreateIterator(kIOMainPortDefault, kIOServicePlane, IOOptionBits(kIORegistryIterateRecursively), &iterator) == KERN_SUCCESS else {
+            return []
         }
         defer { IOObjectRelease(iterator) }
 
-        var found: CFTypeRef?
-        while found == nil {
-            let entry = IOIteratorNext(iterator)
-            guard entry != 0 else { break }
+        var found: [(identity: DisplayIdentity, service: DDCService)] = []
+        var framebuffer: DisplayIdentity?
+        while case let entry = IOIteratorNext(iterator), entry != 0 {
             defer { IOObjectRelease(entry) }
-            let location = IORegistryEntryCreateCFProperty(entry, "Location" as CFString, kCFAllocatorDefault, 0)?
-                .takeRetainedValue() as? String
-            if location == "External" {
-                found = IOAVServiceCreateWithService(kCFAllocatorDefault, entry)?.takeRetainedValue()
+            if isFramebuffer(entry) {
+                // Reset on every framebuffer so a proxy never inherits a previous one's identity.
+                let attributes = IORegistryEntryCreateCFProperty(entry, "DisplayAttributes" as CFString, kCFAllocatorDefault, 0)?
+                    .takeRetainedValue() as? [String: Any]
+                framebuffer = (attributes?["ProductAttributes"] as? [String: Any]).map(identity(from:))
+                continue
             }
+            guard IOObjectConformsTo(entry, "DCPAVServiceProxy") != 0,
+                  let location = IORegistryEntryCreateCFProperty(entry, "Location" as CFString, kCFAllocatorDefault, 0)?
+                    .takeRetainedValue() as? String,
+                  location == "External",
+                  let framebuffer,
+                  let service = DDCService(entry: entry) else { continue }
+            found.append((framebuffer, service))
         }
-        guard let found else { return nil }
-        service = found
+        return found
+    }
+
+    private static func isFramebuffer(_ entry: io_service_t) -> Bool {
+        if IOObjectConformsTo(entry, "IOMobileFramebufferShim") != 0 { return true }
+        var name = [CChar](repeating: 0, count: 128)
+        var className = [CChar](repeating: 0, count: 128)
+        IORegistryEntryGetName(entry, &name)
+        IOObjectGetClass(entry, &className)
+        return String(cString: name).contains("AppleCLCD2") || String(cString: className).contains("AppleCLCD2")
+    }
+
+    private static func identity(from product: [String: Any]) -> DisplayIdentity {
+        DisplayIdentity(
+            vendorID: (product["LegacyManufacturerID"] as? NSNumber)?.uint32Value ?? 0,
+            productID: (product["ProductID"] as? NSNumber)?.uint32Value ?? 0,
+            serial: (product["SerialNumber"] as? NSNumber)?.uint32Value ?? 0,
+            name: product["ProductName"] as? String ?? "")
+    }
+
+    /// The service for one display, or nil unless it pairs with exactly one service.
+    /// Never falls back to "some external service": an ambiguous mapping means unavailable.
+    static func forDisplay(_ id: CGDirectDisplayID) -> DDCService? {
+        guard CGDisplayIsBuiltin(id) == 0 else { return nil }
+        let discovered = discover()
+        var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+        var count: UInt32 = 0
+        guard CGGetOnlineDisplayList(UInt32(ids.count), &ids, &count) == .success else { return nil }
+        let displays = ids.prefix(Int(count)).filter { CGDisplayIsBuiltin($0) == 0 }.map { displayID in
+            (id: displayID, identity: DisplayIdentity(
+                vendorID: CGDisplayVendorNumber(displayID),
+                productID: CGDisplayModelNumber(displayID),
+                serial: CGDisplaySerialNumber(displayID),
+                name: ""))
+        }
+        let matched = DDCServiceMatcher.match(services: discovered.map(\.identity), displays: displays)
+        logger.notice("display \(id): \(discovered.count) DDC services, \(matched.count) matched")
+        guard let index = matched.first(where: { $0.value == id })?.key else { return nil }
+        return discovered[index].service
     }
 
     func read(_ code: VCP, attempts: Int = 3) -> (current: Int, maximum: Int)? {
@@ -102,7 +158,13 @@ final class DDCService: @unchecked Sendable {
 final class DDCLink: @unchecked Sendable {
     typealias VCP = DDCProtocol.VCP
 
-    private let queue = DispatchQueue(label: "com.jespermol.ScreenBrightness.ddc", qos: .userInitiated)
+    let displayID: CGDirectDisplayID
+    private let queue: DispatchQueue
+
+    init(displayID: CGDirectDisplayID) {
+        self.displayID = displayID
+        queue = DispatchQueue(label: "com.jespermol.ScreenBrightness.ddc.\(displayID)", qos: .userInitiated)
+    }
 
     // Only touched on `queue`.
     private var service: DDCService?
@@ -157,7 +219,7 @@ final class DDCLink: @unchecked Sendable {
     /// Runs `body` against the cached service, rediscovering it once if it fails.
     private func withService<T>(_ body: (DDCService) -> T?) -> T? {
         for _ in 0..<2 {
-            if service == nil { service = DDCService() }
+            if service == nil { service = DDCService.forDisplay(displayID) }
             guard let service else { return nil }
             if let value = body(service) { return value }
             self.service = nil

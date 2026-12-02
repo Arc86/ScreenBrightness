@@ -21,11 +21,24 @@ final class SoftwareDimmer {
         var red, green, blue: [CGGammaValue]
     }
 
+    /// Every live dimmer, so one that has to restore all displays' gamma can put the others back.
+    private static let all = NSHashTable<SoftwareDimmer>.weakObjects()
+
     private(set) var factor = 1.0
     private var method: Method = .gamma
     private var displayID: CGDirectDisplayID?
+    /// The display's own table, captured before the first dimmed one is written.
     private var baseTable: GammaTable?
     private var overlay: NSWindow?
+
+    init() {
+        Self.all.add(self)
+    }
+
+    /// Puts every display's ColorSync tables back, for when the app quits.
+    static func restoreAll() {
+        CGDisplayRestoreColorSyncSettings()
+    }
 
     func apply(_ factor: Double, to displayID: CGDirectDisplayID?, method: Method) {
         let factor = min(max(factor, 0.05), 1)
@@ -49,22 +62,33 @@ final class SoftwareDimmer {
     }
 
     /// Re-applies the current dimming, e.g. after the display was reconfigured and macOS reset its tables.
+    /// Gamma is rebuilt from the saved base table, never from the live one, which may still be dimmed.
     func reapply() {
         guard factor < 1, let displayID else { return }
-        let factor = self.factor
-        let method = self.method
-        reset()
-        apply(factor, to: displayID, method: method)
+        switch method {
+        case .gamma: applyGamma(factor, to: displayID)
+        case .overlay: applyOverlay(factor, to: displayID)
+        }
     }
 
+    /// Undoes the dimming on this display only, so other dimmed displays stay dimmed.
     func reset() {
-        if method == .gamma && factor < 1 {
-            CGDisplayRestoreColorSyncSettings()
-        }
+        let restoresGamma = method == .gamma && factor < 1
+        let base = baseTable
         baseTable = nil
         overlay?.orderOut(nil)
         overlay = nil
         factor = 1
+        guard restoresGamma, let displayID else { return }
+        if let base {
+            CGSetDisplayTransferByTable(displayID, UInt32(base.red.count), base.red, base.green, base.blue)
+        } else {
+            // No table of our own to write back: restore every display, then dim the others again.
+            CGDisplayRestoreColorSyncSettings()
+            for other in Self.all.allObjects where other !== self && other.method == .gamma {
+                other.reapply()
+            }
+        }
     }
 
     // MARK: Gamma

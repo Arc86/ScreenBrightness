@@ -29,3 +29,6 @@ xcuserdata/
 .codegraph/
 graphify-out/
 .claude/settings.local.json
+
+# Brainstorming mockups
+.superpowers/

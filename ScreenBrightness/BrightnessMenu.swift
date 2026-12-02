@@ -4,37 +4,78 @@ import SwiftUI
 struct BrightnessMenu: View {
     let controller: BrightnessController
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            MenuHeader(name: controller.display?.name ?? "External Display",
-                       status: controller.status,
-                       level: controller.level,
-                       isHDRActive: controller.isHDRActive)
+    @State private var contentHeight: CGFloat = 0
+    /// Bumped whenever the screen layout may have changed (including mirroring toggles, which keep the screen
+    /// count), so the arrangement gate below is re-evaluated and the section is rebuilt with fresh frames.
+    @State private var arrangementGeneration = 0
+    @State private var window: NSWindow?
+    /// The usable height of the screen this window opens on. Not `NSScreen.main`: that's the screen of
+    /// whichever app had focus, which can be a taller monitor than the one under the clicked icon.
+    @State private var screenHeight: CGFloat?
 
-            if controller.status == .unavailable {
-                UnavailableNotice(retry: { Task { await controller.refresh() } })
+    /// Tall menus (many screens) scroll instead of running off the display.
+    private var maximumHeight: CGFloat {
+        (screenHeight ?? NSScreen.main?.visibleFrame.height ?? 800) * 0.85
+    }
+
+    var body: some View {
+        Group {
+            if contentHeight > maximumHeight {
+                ScrollView { content }
+                    .frame(height: maximumHeight)
             } else {
-                BrightnessSlider(value: controller.level,
-                                 minimum: controller.minimumLevel,
-                                 onChange: { controller.setLevel($0) })
-                    .disabled(controller.status != .ready)
-                PresetGrid(presets: controller.presets,
-                           current: controller.level,
-                           select: controller.apply(preset:))
-                    .disabled(controller.status != .ready)
-                if let state = controller.scheduleState {
-                    ScheduleStatus(state: state, presets: controller.presets,
-                                   pausedUntil: controller.schedulePausedUntil,
-                                   resume: controller.resumeSchedule)
-                }
-                if controller.changeIgnored {
-                    IgnoredChangeNotice(isHDRActive: controller.isHDRActive)
+                content
+            }
+        }
+        .frame(width: 320)
+        .background(WindowReader(window: $window))
+        .onChange(of: window) { updateScreenHeight() }
+        // The window is reused between openings, so resync with the monitor each time it is shown.
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { notification in
+            if notification.object as? NSWindow === window { updateScreenHeight() }
+            Task { await controller.refresh() }
+            arrangementGeneration += 1
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didChangeScreenNotification)) { notification in
+            if notification.object as? NSWindow === window { updateScreenHeight() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
+            arrangementGeneration += 1
+        }
+    }
+
+    private func updateScreenHeight() {
+        guard let screen = window?.screen else { return }
+        screenHeight = screen.visibleFrame.height
+    }
+
+    private var content: some View {
+        let screens = controller.screens
+        let isSingle = screens.count <= 1
+        // Mirrored sets count once, so two screens can still leave nothing to arrange.
+        // Reading the generation makes this body depend on it.
+        let generation = arrangementGeneration
+        let arrangement = isSingle ? [] : DisplayArrangement.current()
+        return VStack(alignment: .leading, spacing: 16) {
+            ForEach(Array(screens.enumerated()), id: \.element.id) { index, screen in
+                if index > 0 { Divider() }
+                ScreenBlock(screen: screen, controller: controller, isCollapsible: !isSingle) {
+                    sharedControls
                 }
             }
+            if screens.isEmpty {
+                // No screen yet: keep the notice the single-screen menu shows when nothing answers.
+                UnavailableNotice(retry: { Task { await controller.refresh() } })
+            }
 
-            if controller.status == .ready {
+            if !isSingle {
                 Divider()
-                MonitorControls(controller: controller)
+                sharedControls
+            }
+
+            if arrangement.count >= 2 {
+                ArrangementSection(frames: arrangement)
+                    .id(generation)
             }
 
             if !controller.inputTap.isTrusted {
@@ -47,11 +88,135 @@ struct BrightnessMenu: View {
             MenuFooter()
         }
         .padding(16)
-        .frame(width: 320)
-        // The window is reused between openings, so resync with the monitor each time it is shown.
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
-            Task { await controller.refresh() }
+        .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { contentHeight = $0 }
+    }
+
+    /// Presets and the schedule apply to every screen, so they sit once, under the screen blocks.
+    @ViewBuilder private var sharedControls: some View {
+        if controller.screens.contains(where: { $0.status != .unavailable }) {
+            PresetGrid(presets: controller.presets,
+                       current: controller.level,
+                       select: controller.apply(preset:))
+                .disabled(controller.status != .ready)
+            if let state = controller.scheduleState {
+                ScheduleStatus(state: state, presets: controller.presets,
+                               pausedUntil: controller.schedulePausedUntil,
+                               resume: controller.resumeSchedule)
+            }
         }
+    }
+}
+
+/// One screen: header, brightness slider, notices and (behind a chevron when there are several screens)
+/// the monitor's other controls. With a single screen the shared controls are placed right after the
+/// slider, which is where the single-screen menu has always had them.
+private struct ScreenBlock<Shared: View>: View {
+    let screen: ScreenController
+    let controller: BrightnessController
+    let isCollapsible: Bool
+    @ViewBuilder let shared: Shared
+
+    @AppStorage private var isCollapsed: Bool
+
+    init(screen: ScreenController, controller: BrightnessController, isCollapsible: Bool,
+         @ViewBuilder shared: () -> Shared) {
+        self.screen = screen
+        self.controller = controller
+        self.isCollapsible = isCollapsible
+        self.shared = shared()
+        _isCollapsed = AppStorage(wrappedValue: true, "menu.collapsed.\(screen.info.unitKey)")
+    }
+
+    private var showsControls: Bool { !isCollapsible || !isCollapsed }
+    /// The built-in screen (and monitors that report nothing) have no controls to expand.
+    private var hasControls: Bool {
+        screen.status == .ready && screen.showsThisMac && MonitorControls.hasContent(screen: screen, controller: controller)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            MenuHeader(name: screen.info.name,
+                       systemImage: screen.info.isBuiltIn ? "laptopcomputer" : "display",
+                       status: screen.status,
+                       level: screen.level,
+                       isHDRActive: screen.isHDRActive,
+                       isExpanded: isCollapsible && hasControls ? Binding(
+                           get: { !isCollapsed },
+                           set: { isCollapsed = !$0 }) : nil)
+
+            if screen.status == .unavailable {
+                UnavailableNotice(retry: { Task { await screen.refresh() } })
+            } else {
+                if !screen.showsThisMac {
+                    OtherInputNotice(screen: screen)
+                }
+                BrightnessSlider(value: screen.level,
+                                 minimum: controller.minimumLevel,
+                                 onChange: { controller.setLevel($0, on: screen) })
+                    .disabled(screen.status != .ready || !screen.showsThisMac)
+                ResolutionRow(screen: screen, confirmation: controller.resolutionConfirmation)
+                if !isCollapsible {
+                    shared
+                }
+                if screen.changeIgnored {
+                    IgnoredChangeNotice(isHDRActive: screen.isHDRActive)
+                }
+            }
+
+            if hasControls, showsControls {
+                Divider()
+                MonitorControls(screen: screen, controller: controller)
+            }
+        }
+        .animation(.snappy(duration: 0.2), value: isCollapsed)
+    }
+}
+
+/// "Larger Text" to "More Space": one small round button per resolution step. Hidden when the screen
+/// offers fewer than two steps.
+private struct ResolutionRow: View {
+    let screen: ScreenController
+    let confirmation: ResolutionConfirmation
+
+    var body: some View {
+        // The steps live on the screen and are loaded there, not in `onAppear`: this view is empty until
+        // they exist, and an empty view never appears.
+        let steps = screen.resolutionSteps
+        if steps.count >= 2 {
+            HStack(spacing: 8) {
+                Text("Larger Text")
+                Spacer(minLength: 0)
+                ForEach(steps, id: \.id) { step in
+                    Button { choose(step) } label: {
+                        Circle()
+                            .fill(step.id == screen.currentModeID ? Color.primary : Color.clear)
+                            .overlay(Circle().strokeBorder(Color.primary.opacity(0.5), lineWidth: 1))
+                            .frame(width: 10, height: 10)
+                            .padding(3)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Looks like \(step.width) × \(step.height)")
+                }
+                Spacer(minLength: 0)
+                Text("More Space")
+            }
+            .font(.system(size: 11))
+            .foregroundStyle(.secondary)
+        }
+    }
+
+    private func choose(_ step: DisplayModeInfo) {
+        let displayID = screen.info.displayID
+        // Refused while a failed revert is retrying, so the rejected mode is never committed.
+        guard step.id != screen.currentModeID, !confirmation.isReverting else { return }
+        // Accept any open prompt (this or another display) first, so `previous` is the mode just kept.
+        confirmation.acceptPending()
+        guard let previous = DisplayModes.current(for: displayID) else { return }
+        // App-only until the user presses Keep, so quitting or crashing during the prompt restores the old mode.
+        guard DisplayModes.apply(step.id, to: displayID, permanently: false) else { return }
+        screen.noteModeApplied(step.id)
+        confirmation.ask(on: displayID, keep: step.id, revertTo: previous.id)
     }
 }
 
@@ -72,13 +237,16 @@ struct BrightnessSymbol: View {
 
 private struct MenuHeader: View {
     let name: String
+    let systemImage: String
     let status: BrightnessController.Status
     let level: Double
     let isHDRActive: Bool
+    /// Set when the block can be collapsed: shows a chevron that toggles it.
+    var isExpanded: Binding<Bool>?
 
     var body: some View {
         HStack(alignment: .center, spacing: 12) {
-            Image(systemName: "display")
+            Image(systemName: systemImage)
                 .font(.system(size: 17, weight: .medium))
                 .foregroundStyle(.white)
                 .frame(width: 34, height: 34)
@@ -111,6 +279,22 @@ private struct MenuHeader: View {
                 .contentTransition(.numericText(value: level))
                 .animation(.snappy, value: level)
                 .opacity(status == .ready ? 1 : 0.35)
+
+            if let isExpanded {
+                Button {
+                    isExpanded.wrappedValue.toggle()
+                } label: {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .rotationEffect(.degrees(isExpanded.wrappedValue ? 90 : 0))
+                        .frame(width: 18, height: 18)
+                        .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                .help(isExpanded.wrappedValue ? "Hide this display's other controls" : "Show this display's other controls")
+                .accessibilityLabel(isExpanded.wrappedValue ? "Hide controls" : "Show controls")
+            }
         }
     }
 
@@ -259,6 +443,31 @@ private struct UnavailableNotice: View {
     }
 }
 
+/// The monitor shows another computer, so this Mac leaves it alone. Offers a way back, and a way to
+/// correct the remembered input when the first reading was the other computer's.
+private struct OtherInputNotice: View {
+    let screen: ScreenController
+
+    var body: some View {
+        let current = screen.currentInput?.name ?? "another input"
+        let home = screen.homeInput?.name ?? "this Mac's input"
+        NoticeCard(systemImage: "cable.connector.horizontal", tint: .blue,
+                   title: "Showing \(current)",
+                   message: "This Mac is on \(home), so it leaves the monitor alone until it's switched back.") {
+            HStack {
+                if let homeInput = screen.homeInput {
+                    Button("Switch to \(homeInput.name)") {
+                        Task { await screen.switchInput(to: homeInput) }
+                    }
+                }
+                if let currentInput = screen.currentInput {
+                    Button("This Mac Uses \(currentInput.name)", action: screen.claimCurrentInput)
+                }
+            }
+        }
+    }
+}
+
 private struct IgnoredChangeNotice: View {
     let isHDRActive: Bool
 
@@ -350,20 +559,20 @@ private struct ScheduleStatus: View {
 
 /// Picks the monitor's colour temperature preset.
 private struct ColorRow: View {
-    let controller: BrightnessController
+    let screen: ScreenController
 
     var body: some View {
         HStack {
             SettingLabel(title: "Color", systemImage: "thermometer.medium")
             Spacer()
             Menu {
-                ForEach(controller.colorPresets) { preset in
+                ForEach(screen.colorPresets) { preset in
                     Toggle(preset.name, isOn: Binding(
-                        get: { controller.colorPreset == preset },
-                        set: { _ in controller.setColorPreset(preset) }))
+                        get: { screen.colorPreset == preset },
+                        set: { _ in screen.setColorPreset(preset) }))
                 }
             } label: {
-                Text(controller.colorPreset?.name ?? "Unknown")
+                Text(screen.colorPreset?.name ?? "Unknown")
             }
             .menuStyle(.button)
             .controlSize(.small)
@@ -374,7 +583,7 @@ private struct ColorRow: View {
 
 /// Picks the monitor's video input. Leaving this Mac's input needs a second click to confirm.
 private struct InputRow: View {
-    let controller: BrightnessController
+    let screen: ScreenController
 
     @State private var pendingInput: MonitorInput?
 
@@ -384,15 +593,15 @@ private struct InputRow: View {
                 SettingLabel(title: "Input", systemImage: "cable.connector.horizontal")
                 Spacer()
                 Menu {
-                    ForEach(controller.inputs) { input in
+                    ForEach(screen.inputs) { input in
                         Toggle(input.name, isOn: Binding(
-                            get: { controller.currentInput == input },
+                            get: { screen.currentInput == input },
                             set: { _ in
-                                if input != controller.currentInput { pendingInput = input }
+                                if input != screen.currentInput { pendingInput = input }
                             }))
                     }
                 } label: {
-                    Text(controller.currentInput?.name ?? "Unknown")
+                    Text(screen.currentInput?.name ?? "Unknown")
                 }
                 .menuStyle(.button)
                 .controlSize(.small)
@@ -407,7 +616,7 @@ private struct InputRow: View {
                         Button("Cancel") { self.pendingInput = nil }
                         Button("Switch") {
                             self.pendingInput = nil
-                            Task { await controller.switchInput(to: pendingInput) }
+                            Task { await screen.switchInput(to: pendingInput) }
                         }
                         .keyboardShortcut(.defaultAction)
                     }
@@ -432,22 +641,31 @@ private struct KeyAccessRow: View {
 
 /// Contrast, volume and input: the monitor's other controls, shown when it supports them.
 private struct MonitorControls: View {
+    let screen: ScreenController
     let controller: BrightnessController
+
+    /// Whether any row below would show. Keep in step with `body`.
+    static func hasContent(screen: ScreenController, controller: BrightnessController) -> Bool {
+        screen.contrast != nil
+            || !screen.colorPresets.isEmpty
+            || (controller.isMonitorAudioActive && controller.volumeScreen === screen && screen.volume != nil)
+            || !screen.inputs.isEmpty
+    }
 
     var body: some View {
         VStack(spacing: 10) {
-            if let contrast = controller.contrast {
+            if let contrast = screen.contrast {
                 CompactSliderRow(title: "Contrast", systemImage: "circle.lefthalf.filled",
-                                 value: contrast, onChange: controller.setContrast)
+                                 value: contrast, onChange: screen.setContrast)
             }
-            if !controller.colorPresets.isEmpty {
-                ColorRow(controller: controller)
+            if !screen.colorPresets.isEmpty {
+                ColorRow(screen: screen)
             }
-            if controller.isMonitorAudioActive, let volume = controller.volume {
-                VolumeRow(controller: controller, volume: volume)
+            if controller.isMonitorAudioActive, controller.volumeScreen === screen, let volume = screen.volume {
+                VolumeRow(screen: screen, volume: volume)
             }
-            if !controller.inputs.isEmpty {
-                InputRow(controller: controller)
+            if !screen.inputs.isEmpty {
+                InputRow(screen: screen)
             }
         }
     }
@@ -475,33 +693,33 @@ private struct CompactSliderRow: View {
 }
 
 private struct VolumeRow: View {
-    let controller: BrightnessController
+    let screen: ScreenController
     let volume: Double
 
     var body: some View {
         HStack(spacing: 8) {
             Button {
-                controller.setMuted(!controller.isMuted)
+                screen.setMuted(!screen.isMuted)
             } label: {
                 Label {
                     Text("Volume")
                         .font(.system(size: 12))
                         .foregroundStyle(.primary)
                 } icon: {
-                    Image(systemName: controller.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                    Image(systemName: screen.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
                         .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(controller.isMuted ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
+                        .foregroundStyle(screen.isMuted ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
                         .contentTransition(.symbolEffect(.replace))
                         .frame(width: 16)
                 }
             }
             .buttonStyle(.plain)
-            .help(controller.isMuted ? "Unmute" : "Mute")
+            .help(screen.isMuted ? "Unmute" : "Mute")
             .frame(width: 92, alignment: .leading)
 
-            Slider(value: Binding(get: { volume }, set: { controller.setVolume($0) }), in: 0...100)
+            Slider(value: Binding(get: { volume }, set: { screen.setVolume($0) }), in: 0...100)
                 .controlSize(.small)
-                .opacity(controller.isMuted ? 0.5 : 1)
+                .opacity(screen.isMuted ? 0.5 : 1)
             Text(volume, format: .number.precision(.fractionLength(0)))
                 .font(.system(size: 11, weight: .medium, design: .rounded))
                 .monospacedDigit()
